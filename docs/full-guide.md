@@ -2022,6 +2022,7 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 - 直接在 Web 页面新增账户、删除误建账户，或录入交易、现金流水、公司行动等事件。
 - 通过 CSV 导入持仓记录，支持先 `dry_run` 预览，再决定是否正式写入。
 - 在事件列表中按账户、日期、方向、代码等条件筛选，并对单账户事件做删除修正。
+- 通过「从富途同步」把本机 FutuOpenD 已登录的保证金账户实时持仓与分币种资金镜像进该账户（fork 新增，见下文与 [投研系统架构](research-system-architecture.md) §4）。
 
 ### 相关接口
 
@@ -2033,6 +2034,8 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 | `/api/v1/portfolio/cash-ledger` | GET | 分页查询现金流水 |
 | `/api/v1/portfolio/corporate-actions` | GET | 分页查询公司行动 |
 | `/api/v1/portfolio/imports/csv/brokers` | GET | 查询内建 CSV 券商解析器 |
+| `/api/v1/portfolio/futu/status` | GET | 查询本机 FutuOpenD 各 REAL 账户持仓计数（fork 新增） |
+| `/api/v1/portfolio/futu/sync` | POST | 将富途保证金账户实时持仓镜像进指定组合账户（fork 新增） |
 | `/api/v1/portfolio/fx/refresh` | POST | 手动刷新汇率缓存 |
 | `/api/v1/portfolio/accounts/{account_id}` | DELETE | 删除/归档持仓账户 |
 | `/api/v1/portfolio/trades/{trade_id}` | DELETE | 删除交易记录 |
@@ -2044,6 +2047,7 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 ### 使用行为说明
 
 - CSV 导入内建 `huatai`、`citic`、`cmb` 解析器；若券商列表接口失败，Web 端会自动回退到这些内建选项。
+- 富途同步（fork 新增）以"镜像流水"方式写入：每条多头股票/ETF 持仓合成一笔 `buy`（数量=实时持仓、单价=实时成本），分币种现金合成期初流入（期初=实时现金+该币种持仓成本，使派生现金收敛到真实余额）；镜像行以 `note=futu:sync:*` 打标，重复同步会先删除旧镜像再重写，幂等。多账户时自动选择有持仓的账户，歧义则报 400 并要求显式传 `futu_acc_id`。期权（代码超出流水存储宽度）与空头腿不镜像，随响应 `skipped` 清单如实上报；融资负债（负现金）与保证金指标（购买力、维持保证金、总资产）以 `margin` 实时区块返回并在页面展示，不写入账本——真实保证金风险请以富途客户端为准。同步成功后自动刷新汇率缓存。
 - 交易数量、价格、手续费、税费、现金金额、每股股息和拆并股比例必须是有限数值；手工事件 API 对 `NaN`、`Infinity`、`1e309` 等非有限输入返回 `422`。CSV 识别出的交易行若含非有限数值或费税合计溢出，解析、`dry_run` 和正式提交均返回带行号/字段的 `400`，整份上传不会写入；请修正文件后重试。空白可选费用仍按原有零值规则处理。本校验不清理历史账本，也不改变超卖、去重或忙碌行的处理方式。
 - 导入流程会先把 CSV 解析成标准化记录，再逐条提交到持仓账本；遇到忙碌行会计入 `failed_count`，不会因为单行冲突让整批请求整体失败。
 - 删除账户使用软删除语义：默认账户列表、快照、风险、录入入口和事件列表不再显示该账户，但交易、现金流水和公司行动不会被物理清理；如需纠正单条流水，需在账户归档前使用事件列表里的删除修正入口。

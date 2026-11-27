@@ -60,6 +60,7 @@
 | [图片识别 Prompt](image-extract-prompt.md) | 图片识别股票信息的 Prompt 与使用边界 |
 | [OpenClaw Skill 集成](openclaw-skill-integration.md) | OpenClaw / Skill 外部集成说明 |
 | [Grok Bot 集成](grok-bot-integration.md) | 2026-08-11 Grok Bot（AI teammate）与 DSA REST / DecisionSignal / Skill 的对接边界 |
+| [投研系统架构与模块边界](research-system-architecture.md) | 本 fork 部署的模块功能边界、数据来源与降级路径总览（推理层/行情持仓/资讯宏观/组合管理/信号回测/策略/调度推送/运行手册） |
 
 ## 部署与打包
 

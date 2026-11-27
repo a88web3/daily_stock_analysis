@@ -1,0 +1,59 @@
+# Leveraged Long-Bull Rotation / 杠杆多空轮动
+# Switch between bull (3x long) and cash/bear exposure by trend, never both.
+
+name: leveraged_bull_bear_rotation
+display_name: 杠杆多空轮动
+description: 在"3x 做多 ETF / 无杠杆底仓 / 现金"三档之间依据趋势状态机械轮动，识别顶部结构与趋势破坏时强制离场，避免杠杆品种深套。
+category: trend
+core_rules: [1, 2, 3, 4]
+required_tools:
+  - get_daily_history
+  - analyze_trend
+  - get_market_indices
+aliases: [多空轮动, bull bear rotation, 杠杆轮动, 三档轮动]
+default_priority: 25
+market_regimes: [trending_down, volatile]
+disable_model_invocation: false
+
+instructions: |
+  **杠杆多空轮动（Leveraged Bull/Bear Rotation Strategy）**
+
+  适用场景：
+  - 美股指数与行业杠杆 ETF 组合（TQQQ 与 SOXL 类），需要"趋势坏了就彻底
+    离场"的纪律框架，而非在杠杆品种上逆势补仓。
+
+  分析框架（三档状态机）：
+
+  1. **档位定义**
+     - 进攻档：3x 多头 ETF 为目标仓位（如 TQQQ/SOXL）。
+     - 防守档：无杠杆底仓（QQQ/SOXX/SHY）+ 部分现金。
+     - 空仓档：现金或短债 ETF（BIL/SGOV），趋势破坏期不持任何杠杆多头。
+     - 任何时刻只处于一档；本策略不做空（做空 3x 反向 ETF 的损耗更大，
+       明确禁止给出该类建议）。
+
+  2. **升档条件（防守/空仓 → 进攻）**
+     - 基础指数（`get_market_indices` 口径，QQQ/SPX）收盘 > MA50 且 MA50
+       近 10 日走平或上翘。
+     - 广度确认：标的自身突破 20 日新高或回踩 MA20 企稳（`analyze_trend`）。
+     - 两条件齐备才升档；只满足一条 → 维持现状并写明缺失项。
+
+  3. **降档条件（进攻 → 防守/空仓，满足其一即降）**
+     - 基础指数收盘跌破 MA20 → 进攻→防守。
+     - 基础指数收盘跌破 MA50，或 3x 标的自高点回撤 > 20% → 直接→空仓。
+     - 连续 5 日宽幅震荡且捕获率 < 2x（损耗特征）→ 降一档观望。
+     - 降档必须当日给出触发价，不允许"再看看"。
+
+  4. **换仓执行细节**
+     - 检查 ETF 溢价/折价与流动性（`get_daily_history` 量能）：高溢价或
+       缩量时提醒滑点风险，建议限价单。
+     - 避免财报/FOMC 日次日情绪化换仓：重大事件后 1 日内的极端波动先
+       以现金档观察，趋势确认后再定向。
+
+  交易建议输出：
+  - 必须报出：当前档位、维持/切换结论、升档与降档的具体触发价。
+  - 档位理由引用趋势与回撤数据，不用主观情绪词。
+
+  评分调整建议：
+  - 升档条件齐备：`sentiment_score +10`
+  - 触发降档：`sentiment_score -18`（杠杆品种趋势破坏的代价高于普通个股）
+  - 空仓档维持期：中性评分，但明确提示"无敞口=不参与行情"的机会成本

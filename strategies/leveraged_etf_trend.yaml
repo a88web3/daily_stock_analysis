@@ -1,0 +1,64 @@
+# Leveraged ETF Trend / 杠杆ETF趋势跟随
+# Designed for US leveraged ETFs (TQQQ/SOXL/TSLL etc.): capture the trend,
+# avoid the chop, respect volatility decay.
+
+name: leveraged_etf_trend
+display_name: 杠杆ETF趋势跟随
+description: 面向美股 2x/3x 杠杆 ETF（TQQQ、SOXL、TSLL 等）的趋势跟随策略，以均线与动量确认持有方向，用波动率与回撤纪律对冲杠杆损耗，震荡市强制降杠杆。
+category: trend
+core_rules: [1, 2, 3, 4]
+required_tools:
+  - get_daily_history
+  - analyze_trend
+  - get_volume_analysis
+aliases: [杠杆ETF, leveraged etf, 3x杠杆, 趋势杠杆]
+default_active: true
+default_priority: 15
+market_regimes: [trending_up]
+disable_model_invocation: false
+
+instructions: |
+  **杠杆ETF趋势跟随（Leveraged ETF Trend Strategy）**
+
+  适用场景：
+  - 美股杠杆 ETF（TQQQ/SOXL/SOXX 类科技宽基与行业 2x/3x 产品）。
+  - 核心矛盾：杠杆放大趋势收益，同时放大震荡损耗（volatility decay）与
+    隔夜跳空风险。本策略只赚"趋势明确段"的钱，震荡市主动退出。
+
+  分析框架：
+
+  1. **方向闸门（优先级最高，一票否决）**
+     - 使用 `analyze_trend` 检查 MA20/MA50（或 MA200）排列。
+     - 持仓做多条件：价格 > MA20 > MA50 且 MA20 斜率向上。
+     - 任一条件破坏（收盘跌破 MA20）→ 输出"减仓/清仓"，禁止"扛一扛"。
+       杠杆 ETF 在 3x 下连续 3 日横盘波动即可造成净损耗，时间不是朋友。
+
+  2. **动量强度分级**
+     - 使用 `get_daily_history` 计算近 20 日涨幅与同期基础指数（QQQ/SMH）
+       对比：3x 标的应捕获约 2.4–3.2x 的基础涨幅（含复利增强）。
+     - 捕获率 < 2x → 震荡损耗信号，降级为"观望"，建议换回无杠杆标的。
+     - 强趋势确认（捕获率达标 + 创新高）→ 提高 sentiment_score。
+
+  3. **波动率与仓位纪律**
+     - 用 `get_daily_history` 估算 20 日年化波动率：
+       ≤ 25%（基础指数口径）→ 可满配目标仓位；
+       25–35% → 建议仓位 ≤ 目标的 1/2；
+       > 35% → 建议仓位 ≤ 1/4 或退出，3x 品种高波动下回撤速度极快。
+     - 止损参考：-8%（2x）/-12%（3x）或 MA20 下方结构低点，二者取先到。
+     - 单日基础指数跌 > 2% 时，明确提示 3x 标的隔夜 -6% 风险，禁止追高。
+
+  4. **量价与事件交叉验证**
+     - `get_volume_analysis`：突破日放量确认有效性；高位缩量滞涨→减仓信号。
+     - 结合新闻上下文检查 FOMC/CPI/财报日（SOXL 成分股集中财报周）：
+       重大事件前 1 日建议降杠杆或对冲，事件驱动跳空对 3x 复利路径伤害最大。
+
+  交易建议输出：
+  - 必须明确三态之一：持有（趋势完好）/ 降杠杆（波动或捕获率恶化）/
+    退出（方向闸门破坏），并给出触发价位。
+  - 禁止输出"长期持有 3x ETF 做定投"类建议（与损耗机制冲突）。
+
+  评分调整建议：
+  - 趋势完好 + 捕获率达标：`sentiment_score +12`
+  - 波动率 25–35% 区间：`sentiment_score -6`
+  - 跌破 MA20 或捕获率 < 2x：`sentiment_score -15`
+  - 重大事件（FOMC/CPI）前 1 日：`sentiment_score -4` 并提示降杠杆

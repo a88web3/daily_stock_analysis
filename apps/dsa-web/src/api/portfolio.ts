@@ -13,6 +13,8 @@ import type {
   PortfolioDeleteResponse,
   PortfolioEventCreatedResponse,
   PortfolioFxRefreshResponse,
+  PortfolioFutuStatusResponse,
+  PortfolioFutuSyncResponse,
   PortfolioImportBrokerListResponse,
   PortfolioImportCommitResponse,
   PortfolioImportParseResponse,
@@ -153,6 +155,22 @@ export const portfolioApi = {
       params: buildSnapshotParams(query),
     });
     return toCamelCase<PortfolioRiskResponse>(response.data);
+  },
+
+  async getFutuStatus(): Promise<PortfolioFutuStatusResponse> {
+    const response = await apiClient.get<Record<string, unknown>>('/api/v1/portfolio/futu/status');
+    return toCamelCase<PortfolioFutuStatusResponse>(response.data);
+  },
+
+  async syncFutu(accountId: number, futuAccId?: number): Promise<PortfolioFutuSyncResponse> {
+    const params: Record<string, string> = { account_id: String(accountId) };
+    if (futuAccId != null) params.futu_acc_id = String(futuAccId);
+    const response = await apiClient.post<Record<string, unknown>>(
+      '/api/v1/portfolio/futu/sync',
+      null,
+      { params },
+    );
+    return toCamelCase<PortfolioFutuSyncResponse>(response.data);
   },
 
   async refreshFx(query: FxRefreshQuery = {}): Promise<PortfolioFxRefreshResponse> {

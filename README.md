@@ -12,6 +12,8 @@
 > | 本地推理优先 | MLX / Ollama / LM Studio 等 OpenAI 兼容服务可做主模型；`LLM_REQUEST_TIMEOUT_SECONDS`（默认 360）令慢/挂请求自动降级云端链，而非拖满单股超时。见 `docs/LLM_CONFIG_GUIDE.md` §4b |
 > | `NEWS_INTEL_TRUSTED_CIDRS`（默认空） | 资讯源 SSRF 校验的可选可信网段，用于 fake-IP 代理环境；默认留空即上游严格校验 |
 > | 资讯源默认集换代 | 按"3 天新鲜度 + 必须带时间戳"实测换入财联社快讯/深度、富途快讯、CNBC 等，退役无时间戳的热榜源 |
+> | 富途持仓一键同步 | 持仓管理页新增「从富途同步」：保证金账户实时持仓/分币种资金镜像进组合流水（可重复执行、期权与空头如实上报跳过）；见 `docs/research-system-architecture.md` |
+> | 美股杠杆 ETF 策略 ×3 | `leveraged_etf_trend` / `volatility_target` / `leveraged_bull_bear_rotation` 三个策略模板（趋势闸门、损耗监控、三档轮动） |
 >
 > 上游功能、部署方式与支持矩阵以下方原文与 [上游文档](https://github.com/ZhuLinsen/daily_stock_analysis) 为准。
 

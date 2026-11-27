@@ -297,3 +297,45 @@ class PortfolioRiskResponse(BaseModel):
     drawdown: Dict[str, Any] = Field(default_factory=dict)
     stop_loss: Dict[str, Any] = Field(default_factory=dict)
     decision_signal_risk: PortfolioDecisionSignalRiskBlock = Field(default_factory=PortfolioDecisionSignalRiskBlock)
+
+
+class PortfolioFutuSyncPositionItem(BaseModel):
+    code: str
+    name: str = ""
+    qty: float
+    cost_price: float
+    market_value: Optional[float] = None
+
+
+class PortfolioFutuSyncSkippedItem(BaseModel):
+    code: str
+    name: str = ""
+    qty: float
+    side: str
+    reason: str
+
+
+class PortfolioFutuSyncResponse(BaseModel):
+    portfolio_account_id: int
+    portfolio_account_name: str
+    futu_acc_id: int
+    as_of: str
+    mirrored_positions: List[PortfolioFutuSyncPositionItem] = Field(default_factory=list)
+    skipped: List[PortfolioFutuSyncSkippedItem] = Field(default_factory=list)
+    cash_events: List[Dict[str, Any]] = Field(default_factory=list)
+    trades_created: int
+    rows_replaced: int
+    margin: Dict[str, Any] = Field(default_factory=dict)
+    fx: Optional[Dict[str, Any]] = None
+
+
+class PortfolioFutuStatusAccountItem(BaseModel):
+    acc_id: int
+    account_role: Optional[str] = None
+    position_count: int
+    included_count: int
+    skipped_count: int
+
+
+class PortfolioFutuStatusResponse(BaseModel):
+    accounts: List[PortfolioFutuStatusAccountItem] = Field(default_factory=list)

@@ -339,3 +339,56 @@ export interface PortfolioFxRefreshResponse {
   staleCount: number;
   errorCount: number;
 }
+
+export interface PortfolioFutuSyncPositionItem {
+  code: string;
+  name: string;
+  qty: number;
+  costPrice: number;
+  marketValue: number | null;
+}
+
+export interface PortfolioFutuSyncSkippedItem {
+  code: string;
+  name: string;
+  qty: number;
+  side: string;
+  reason: string;
+}
+
+export interface PortfolioFutuMargin {
+  currency?: string;
+  totalAssets?: number | null;
+  cash?: number | null;
+  marketVal?: number | null;
+  power?: number | null;
+  maintenanceMargin?: number | null;
+  riskLevel?: string;
+  cashByCurrency?: Record<string, number>;
+}
+
+export interface PortfolioFutuSyncResponse {
+  portfolioAccountId: number;
+  portfolioAccountName: string;
+  futuAccId: number;
+  asOf: string;
+  mirroredPositions: PortfolioFutuSyncPositionItem[];
+  skipped: PortfolioFutuSyncSkippedItem[];
+  cashEvents: Array<{ currency: string; amount: number; direction: string }>;
+  tradesCreated: number;
+  rowsReplaced: number;
+  margin: PortfolioFutuMargin;
+  fx?: { updatedCount?: number; errorCount?: number; error?: string } | null;
+}
+
+export interface PortfolioFutuStatusAccountItem {
+  accId: number;
+  accountRole: string | null;
+  positionCount: number;
+  includedCount: number;
+  skippedCount: number;
+}
+
+export interface PortfolioFutuStatusResponse {
+  accounts: PortfolioFutuStatusAccountItem[];
+}

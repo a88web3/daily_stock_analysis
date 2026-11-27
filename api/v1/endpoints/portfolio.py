@@ -25,6 +25,8 @@ from api.v1.schemas.portfolio import (
     PortfolioDeleteResponse,
     PortfolioEventCreatedResponse,
     PortfolioFxRefreshResponse,
+    PortfolioFutuStatusResponse,
+    PortfolioFutuSyncResponse,
     PortfolioImportBrokerListResponse,
     PortfolioImportCommitResponse,
     PortfolioImportParseResponse,
@@ -674,3 +676,55 @@ def get_risk_report(
         raise _bad_request(exc)
     except Exception as exc:
         raise _internal_error("Get risk report failed", exc)
+
+
+@router.get(
+    "/futu/status",
+    response_model=PortfolioFutuStatusResponse,
+    responses={500: {"model": ErrorResponse}},
+    summary="List live Futu REAL accounts with position counts",
+)
+def get_futu_status() -> PortfolioFutuStatusResponse:
+    from src.services.portfolio_futu_sync_service import (
+        FutuSyncError,
+        PortfolioFutuSyncService,
+    )
+
+    try:
+        data = PortfolioFutuSyncService().list_status()
+    except FutuSyncError as exc:
+        raise _bad_request(exc)
+    except Exception as exc:
+        raise _internal_error("Futu status failed", exc)
+    return PortfolioFutuStatusResponse(**data)
+
+
+@router.post(
+    "/futu/sync",
+    response_model=PortfolioFutuSyncResponse,
+    responses={400: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
+    summary="Mirror live Futu margin account into the portfolio ledger",
+)
+def sync_futu_positions(
+    account_id: int = Query(..., description="Portfolio account to overwrite"),
+    futu_acc_id: Optional[int] = Query(None, description="Specific Futu REAL account id"),
+    as_of: Optional[date] = Query(None, description="Mirror date, default today"),
+) -> PortfolioFutuSyncResponse:
+    from src.services.portfolio_futu_sync_service import (
+        FutuSyncError,
+        PortfolioFutuSyncService,
+    )
+
+    try:
+        data = PortfolioFutuSyncService().sync_account(
+            portfolio_account_id=account_id,
+            futu_acc_id=futu_acc_id,
+            as_of=as_of,
+        )
+    except FutuSyncError as exc:
+        raise _bad_request(exc)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    except Exception as exc:
+        raise _internal_error("Futu sync failed", exc)
+    return PortfolioFutuSyncResponse(**data)

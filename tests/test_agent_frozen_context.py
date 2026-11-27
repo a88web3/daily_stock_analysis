@@ -119,11 +119,17 @@ class DesktopBackendPackagingAssetsTestCase(unittest.TestCase):
         strategies_dir = self.repo_root / "strategies"
         strategy_names = sorted(path.stem for path in strategies_dir.glob("*.yaml"))
 
-        self.assertEqual(len(strategy_names), 15)
+        # FORK (2026-11-27): +3 US/leveraged-ETF strategies shipped in this fork
+        # (leveraged_etf_trend, volatility_target, leveraged_bull_bear_rotation)
+        # -> 18 builtin strategy yamls.
+        self.assertEqual(len(strategy_names), 18)
         self.assertIn("bottom_volume", strategy_names)
         self.assertIn("chan_theory", strategy_names)
         self.assertIn("ma_golden_cross", strategy_names)
         self.assertIn("wave_theory", strategy_names)
+        self.assertIn("leveraged_etf_trend", strategy_names)
+        self.assertIn("volatility_target", strategy_names)
+        self.assertIn("leveraged_bull_bear_rotation", strategy_names)
 
     def test_backend_pyinstaller_scripts_include_strategies_data_directory(self):
         macos_script = (self.repo_root / "scripts" / "build-backend-macos.sh").read_text(

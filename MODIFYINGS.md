@@ -189,7 +189,76 @@ pipeline.
 
 ---
 
-## 6. Documentation
+## 6. Futu portfolio sync — mirror live margin account into the portfolio ledger
+
+**Files:** `src/services/portfolio_futu_sync_service.py` (new),
+`api/v1/endpoints/portfolio.py`, `api/v1/schemas/portfolio.py`,
+`apps/dsa-web/src/{pages/PortfolioPage.tsx,api/portfolio.ts,types/portfolio.ts,locales/featureText.ts}`,
+`tests/test_portfolio_futu_sync_service.py` (new)
+
+**Upstream behavior.** The portfolio module (snapshot / manual entry / CSV
+import / risk) derives positions only from locally recorded trades; the CSV
+parser registry supports three A-share brokers. A Futu user saw an empty
+portfolio page because nothing imported live Futu holdings into that ledger.
+
+**Fork behavior.** `GET /portfolio/futu/status` lists live REAL accounts with
+position counts; `POST /portfolio/futu/sync?account_id=…` mirrors the Futu
+margin account (auto-selecting the funded one when unambiguous) into the
+portfolio account as synthetic ledger rows tagged `note=futu:sync:*`:
+
+- one `buy` trade per LONG stock/ETF position (quantity=live qty,
+  price=live cost basis), stored under the **analysis symbol** (`TQQQ`, not
+  `US.TQQQ`) so snapshot price lookup hits the daily-bar table;
+- per-currency opening cash = live cash + mirrored position cost of that
+  currency, so derived cash converges to the real Futu balance (negative
+  financing legs stay visible in the returned `margin` block instead of
+  corrupting the ledger);
+- re-sync is idempotent: previous `futu:sync:*` rows are deleted first
+  (replace-in-batch), then rewritten from live data;
+- option symbols (Futu codes exceed the `String(16)` ledger column) and SHORT
+  legs are **not** mirrored; they are returned in `skipped` with explicit
+  reasons — no silent data loss.
+
+Margin health data (total assets, buying power, maintenance margin,
+per-currency cash including negative = financing) is returned live and shown
+in a new WebUI card; it is never persisted, because the trade-derivation model
+cannot represent borrowings faithfully. FX rates refresh after each sync.
+Frontend: the Portfolio page gains a “Sync from Futu” action (disabled in the
+all-accounts view per the existing write-scope guard), a sync-result panel with
+margin card and skipped list, in zh/en.
+
+---
+
+## 7. Leveraged-ETF strategy templates (US market)
+
+**Files:** `strategies/leveraged_etf_trend.yaml`, `strategies/volatility_target.yaml`,
+`strategies/leveraged_bull_bear_rotation.yaml` (new), `tests/test_agent_frozen_context.py`
+
+**Upstream behavior.** 15 built-in strategy templates, A-share oriented
+(龙虎/龙头/情绪周期 etc.); no leveraged-ETF playbooks.
+
+**Fork behavior.** Three additional templates in the same schema
+(`load_skill_from_yaml` verified): trend-following with decay/capture-rate
+gates, volatility targeting for position sizing, and a three-state
+bull/defensive/cash rotation state machine. They encode the
+never-recommend-DCA-into-3x rule and forbid shorting inverse ETFs inside
+`instructions`. The desktop bundle inventory test now pins 18 templates.
+
+---
+
+## 8. Sponsor & affiliate cleanup (fork request)
+
+All sponsor blocks, donation QR images (wechatpay / alipay / ko-fi / anspire
+banner / stale xiaohongshu asset — all zero-references), and affiliate query
+parameters (`?aff=`, `?share_code=`, `?reg=`, `?code=`, `?utm_source=github&utm_campaign=…`)
+were removed from READMEs, docs, `.env.example` and the WebUI config-registry
+descriptions. Trendshift/star-history honor badges and the author's official
+contact section (email, Xiaohongshu QR + link, issue tracker) are kept.
+`CHANGELOG.md` history entries are append-only upstream records and stay as-is.
+
+---
+
+## 9. Documentation
 
 `docs/full-guide.md` carries the Futu holdings/watchlist contract (ETF switch,
 strict semantics); `docs/LLM_CONFIG_GUIDE.md` §4b documents OpenAI-compatible
@@ -198,11 +267,14 @@ performance baseline, health probe and restart guidance;
 `docs/intelligence-sources.md` keeps upstream source-type documentation, with
 this fork's default-set changes recorded here. `.env.example` documents every
 new variable, and `README.md` carries a fork banner pointing to this file and
-`NOTICE.md`.
+`NOTICE.md`. `docs/research-system-architecture.md` (new) maps every module's
+functional boundary and data source for this research-system deployment,
+including the LLM routing table, Futu integration surface, news feed audit,
+decision-signal/backtest/risk wiring, and the operational runbook.
 
 ---
 
-## 7. Not modified
+## 10. Not modified
 
 The following were examined and deliberately left at upstream behavior:
 

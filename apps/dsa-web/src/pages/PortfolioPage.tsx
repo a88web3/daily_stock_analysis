@@ -41,6 +41,7 @@ import type {
   PortfolioCorporateActionListItem,
   PortfolioCorporateActionType,
   PortfolioCostMethod,
+  PortfolioFutuSyncResponse,
   PortfolioImportBrokerItem,
   PortfolioImportCommitResponse,
   PortfolioImportParseResponse,
@@ -678,6 +679,11 @@ const PortfolioPage: React.FC = () => {
   const [csvParseResult, setCsvParseResult] = useState<PortfolioImportParseResponse | null>(null);
   const [csvCommitResult, setCsvCommitResult] = useState<PortfolioImportCommitResponse | null>(null);
   const [brokerLoadWarning, setBrokerLoadWarning] = useState<string | null>(null);
+
+  const [futuSyncing, setFutuSyncing] = useState(false);
+  const [futuSyncResult, setFutuSyncResult] = useState<PortfolioFutuSyncResponse | null>(null);
+  const [futuSyncError, setFutuSyncError] = useState<string | null>(null);
+  const [futuLastSyncAt, setFutuLastSyncAt] = useState<string | null>(null);
 
   const [eventType, setEventType] = useState<EventType>('trade');
   const [eventDateFrom, setEventDateFrom] = useState('');
@@ -1419,6 +1425,24 @@ const PortfolioPage: React.FC = () => {
     }
   };
 
+  const handleSyncFutu = async () => {
+    if (!writableAccountId || isLoading || futuSyncing) {
+      return;
+    }
+    try {
+      setFutuSyncing(true);
+      setFutuSyncError(null);
+      const result = await portfolioApi.syncFutu(writableAccountId);
+      setFutuSyncResult(result);
+      setFutuLastSyncAt(new Date().toISOString());
+      await refreshPortfolioData();
+    } catch (err) {
+      setFutuSyncError(getParsedApiError(err).message || text.futuSyncError);
+    } finally {
+      setFutuSyncing(false);
+    }
+  };
+
   const decisionSignalRiskPreviewItems = (risk?.decisionSignalRisk?.items ?? []).slice(0, 3);
   const formatDecisionSignalRiskAction = (signal: Partial<DecisionSignalItem>): string => (
     getDecisionActionLabel(
@@ -1495,6 +1519,15 @@ const PortfolioPage: React.FC = () => {
                 </button>
                 <button
                   type="button"
+                  onClick={() => void handleSyncFutu()}
+                  disabled={!writableAccountId || isLoading || futuSyncing}
+                  title={writableAccountId ? text.futuSyncTitle : text.writeBlocked}
+                  className="btn-secondary text-sm flex-1"
+                >
+                  {futuSyncing ? text.syncingFutu : text.syncFutu}
+                </button>
+                <button
+                  type="button"
                   onClick={openAccountDeleteDialog}
                   disabled={!canDeleteSelectedAccount}
                   className="btn-secondary text-sm flex-1 border-red-400/40 text-red-100 hover:bg-red-500/15 disabled:border-white/10 disabled:text-secondary"
@@ -1534,6 +1567,65 @@ const PortfolioPage: React.FC = () => {
           title={text.analysisTask}
           message={positionAnalysisMessage}
         />
+      ) : null}
+      {futuSyncError ? (
+        <InlineAlert
+          variant="warning"
+          title={text.futuSyncError}
+          message={typeof futuSyncError === 'string' ? futuSyncError : text.futuNeedOpenD}
+        />
+      ) : null}
+      {futuSyncResult ? (
+        <Card padding="md">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-foreground">{text.futuSyncTitle}</h2>
+              {futuLastSyncAt ? (
+                <span className="text-xs text-secondary">
+                  {text.futuLastSync}: {new Date(futuLastSyncAt).toLocaleString(language === 'en' ? 'en-US' : 'zh-CN')}
+                </span>
+              ) : null}
+            </div>
+            <p className="text-xs text-secondary">
+              {formatUiText(text.futuSyncedMessage, {
+                count: futuSyncResult.mirroredPositions.length,
+                replaced: futuSyncResult.rowsReplaced,
+              })}
+              {futuSyncResult.skipped.length > 0
+                ? ` ${formatUiText(text.futuSkippedDetail, { count: futuSyncResult.skipped.length })}`
+                : ''}
+            </p>
+            {futuSyncResult.margin && Object.keys(futuSyncResult.margin).length > 0 ? (
+              <div className="rounded-lg border border-white/10 bg-white/[0.02] p-3">
+                <p className="text-xs font-semibold text-secondary mb-2">{text.futuMarginTitle}</p>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs">
+                  <div><span className="text-secondary">{text.futuTotalAssets}</span><br />{formatMoney(futuSyncResult.margin.totalAssets, futuSyncResult.margin.currency || 'HKD')}</div>
+                  <div><span className="text-secondary">{text.futuAccountCash}</span><br />{formatMoney(futuSyncResult.margin.cash, futuSyncResult.margin.currency || 'HKD')}</div>
+                  <div><span className="text-secondary">{text.futuPower}</span><br />{formatMoney(futuSyncResult.margin.power, futuSyncResult.margin.currency || 'HKD')}</div>
+                  <div><span className="text-secondary">{text.futuMaintenanceMargin}</span><br />{formatMoney(futuSyncResult.margin.maintenanceMargin, futuSyncResult.margin.currency || 'HKD')}</div>
+                </div>
+                {futuSyncResult.margin.cashByCurrency && Object.keys(futuSyncResult.margin.cashByCurrency).length > 0 ? (
+                  <div className="mt-2 text-xs">
+                    <span className="text-secondary">{text.futuCurrencyBreakdown}（{text.futuNegativeCashHint}）: </span>
+                    {Object.entries(futuSyncResult.margin.cashByCurrency)
+                      .map(([ccy, amt]) => `${ccy} ${Number(amt).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`)
+                      .join('  |  ')}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+            {futuSyncResult.skipped.length > 0 ? (
+              <div className="text-xs">
+                <p className="font-semibold text-secondary mb-1">{text.futuSkipListTitle}</p>
+                <ul className="space-y-0.5 text-secondary">
+                  {futuSyncResult.skipped.map((item) => (
+                    <li key={item.code}>{item.code}（{item.name}）: {item.reason}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </div>
+        </Card>
       ) : null}
 
       {(showCreateAccount || !hasAccounts) ? (
