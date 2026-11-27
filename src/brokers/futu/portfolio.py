@@ -372,8 +372,17 @@ def _filter_stock_codes(
     host: str,
     port: int,
     position_codes: List[str],
+    *,
+    strict: bool = True,
 ) -> List[str]:
-    """Keep A/HK/US stocks (and ETFs when enabled) and report unsupported codes."""
+    """Keep A/HK/US stocks (and ETFs when enabled).
+
+    ``strict`` controls the unknown-static-type boundary: position import keeps
+    the upstream fail-fast contract (unclassifiable code aborts the whole
+    import), while watchlist import logs and skips such codes, because Futu
+    groups commonly contain options, futures and template placeholders that are
+    intentionally out of analysis scope.
+    """
 
     if not position_codes:
         return []
@@ -457,8 +466,14 @@ def _filter_stock_codes(
             ", ".join(unsupported_codes),
         )
     if missing_codes:
-        raise FutuPortfolioError(
-            "无法确认证券类型的 Futu 持仓: " + ", ".join(missing_codes)
+        if strict:
+            raise FutuPortfolioError(
+                "无法确认证券类型的 Futu 持仓: " + ", ".join(missing_codes)
+            )
+        logger.warning(
+            "Skipped %d Futu codes with unclassifiable static type: %s",
+            len(missing_codes),
+            ", ".join(missing_codes),
         )
 
     result: List[str] = []
@@ -473,9 +488,15 @@ def _filter_stock_codes(
         if analysis_code not in result:
             result.append(analysis_code)
     if conversion_failures:
-        raise FutuPortfolioError(
-            "无法转换已确认的 Futu 正股代码到当前分析格式: "
-            + ", ".join(conversion_failures)
+        if strict:
+            raise FutuPortfolioError(
+                "无法转换已确认的 Futu 正股代码到当前分析格式: "
+                + ", ".join(conversion_failures)
+            )
+        logger.warning(
+            "Skipped %d Futu codes not convertible to analysis format: %s",
+            len(conversion_failures),
+            ", ".join(conversion_failures),
         )
     return result
 
@@ -505,3 +526,92 @@ def load_futu_stock_codes() -> List[str]:
         ", ".join(stock_codes),
     )
     return stock_codes
+
+
+# --- FORK ADDITION (2026-11-27): Futu watchlist (自选股) import ---------------
+# Upstream only exposes real-position import (``--portfolio futu``). This fork
+# additionally reads the user's Futu security groups so a watchlist maintained
+# in the Futu app can drive analysis without manual STOCK_LIST sync.
+# Controlled by FUTU_WATCHLIST_GROUPS (comma-separated group names; empty/absent
+# = feature off for CLI, or the FUTU_WATCHLIST_DEFAULT_GROUPS below when the
+# ``--portfolio futu-watchlist`` mode is requested). Read-only: only
+# get_user_security_group / get_user_security quote queries are used.
+
+_FUTU_WATCHLIST_DEFAULT_GROUPS = ("特别关注",)
+
+
+def _configured_watchlist_groups() -> List[str]:
+    """Return the watchlist group names to read from Futu.
+
+    ``FUTU_WATCHLIST_GROUPS`` overrides the built-in default (``特别关注``).
+    """
+    raw = (os.getenv("FUTU_WATCHLIST_GROUPS") or "").strip()
+    if not raw:
+        return list(_FUTU_WATCHLIST_DEFAULT_GROUPS)
+    groups = [item.strip() for item in raw.split(",") if item.strip()]
+    if not groups:
+        raise FutuPortfolioError("FUTU_WATCHLIST_GROUPS 配置后不能为空")
+    return groups
+
+
+def _load_watchlist_codes(api: _FutuApi, host: str, port: int, groups: List[str]) -> List[str]:
+    """Collect raw Futu codes from the requested watchlist groups (read-only)."""
+    context = None
+    raw_codes: List[str] = []
+    try:
+        context = api.OpenQuoteContext(host=host, port=port)
+        ret, available = context.get_user_security_group(group_type="ALL")
+        if ret != api.RET_OK:
+            raise FutuPortfolioError(f"查询 Futu 自选分组失败: {available}")
+        known = {
+            str(row.get("group_name") or "").strip()
+            for row in _iter_rows(available, "Futu 自选分组查询")
+        }
+        for group in groups:
+            if group not in known:
+                raise FutuPortfolioError(
+                    "Futu 自选分组不存在: "
+                    + group
+                    + "；可用分组: "
+                    + ", ".join(sorted(name for name in known if name))
+                )
+            ret, data = context.get_user_security(group_name=group)
+            if ret != api.RET_OK:
+                raise FutuPortfolioError(f"查询 Futu 自选股失败（{group}）: {data}")
+            for row in _iter_rows(data, "Futu 自选股查询"):
+                code = str(row.get("code") or "").strip().upper()
+                if code and code not in raw_codes:
+                    raw_codes.append(code)
+    except FutuPortfolioError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - translate SDK/network failures
+        raise FutuPortfolioError(f"查询 Futu 自选股失败: {exc}") from exc
+    finally:
+        _safe_close(context)
+    return raw_codes
+
+
+def load_futu_watchlist_codes() -> List[str]:
+    """Return deduplicated analysis codes from configured Futu watchlist groups.
+
+    ``FUTU_WATCHLIST_GROUPS`` (comma-separated) selects the groups to read; when
+    unset, ``特别关注`` (Futu's built-in "starred" group) is used. Group names are
+    validated against the live group list and an unknown name fails explicitly
+    rather than silently returning nothing. Conversion reuses the same A/HK/US
+    boundary and code-format rules as position import; unsupported markets,
+    options, futures and other non-stock symbols are logged and skipped.
+    """
+    api = _load_futu_api()
+    host, port = _connection_settings()
+    groups = _configured_watchlist_groups()
+    raw_codes = _load_watchlist_codes(api, host, port, groups)
+    stock_codes = _filter_stock_codes(api, host, port, raw_codes, strict=False)
+    logger.info(
+        "Loaded %d stocks from Futu watchlist groups (%s; raw codes: %d): %s",
+        len(stock_codes),
+        ", ".join(groups),
+        len(raw_codes),
+        ", ".join(stock_codes),
+    )
+    return stock_codes
+

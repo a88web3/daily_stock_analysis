@@ -48,6 +48,9 @@ _BUILTIN_SOURCE_TEMPLATES = [
         "market": "us",
         "description": "SEC official press release RSS feed for US market evidence.",
     },
+    # FORK BEHAVIOR (2026-11-27): kept as a manual template only — excluded from
+    # the auto-created default set because its announcement cadence leaves 0-1
+    # items inside the default 3-day freshness window. See MODIFYINGS.md.
     {
         "template_id": "hkex-news",
         "name": "HKEX Market News",
@@ -56,6 +59,7 @@ _BUILTIN_SOURCE_TEMPLATES = [
         "scope_type": "market",
         "market": "hk",
         "description": "HKEX public news entry for Hong Kong market evidence. Test before enabling.",
+        "default_enabled": False,
     },
     {
         "template_id": "global-marketwatch",
@@ -66,42 +70,80 @@ _BUILTIN_SOURCE_TEMPLATES = [
         "market": "global",
         "description": "Public market news RSS for global market context. Test before enabling.",
     },
+    # FORK ADDITION (2026-11-27): CNBC verified to publish fresh items with
+    # reliable pubDates (30 items, dense update cadence), strengthening US-market
+    # evidence coverage alongside upstream's MarketWatch template.
+    {
+        "template_id": "us-cnbc-news",
+        "name": "CNBC Finance RSS",
+        "source_type": "rss",
+        "url": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114",
+        "scope_type": "market",
+        "market": "us",
+        "description": "CNBC top finance stories with reliable pubDates for US market evidence.",
+    },
 ]
+# FORK BEHAVIOR (2026-11-27): upstream's ``newsnow-cls-hot`` / ``newsnow-xueqiu-hotstock``
+# defaults are retired here. cls-hot returns items without any date field, and
+# xueqiu-hotstock is a gain/loss leaderboard rather than a news stream; neither
+# can satisfy the freshness contract, so their items never reach the analysis
+# context. Deployments that already created them are disabled on bootstrap.
+# HKEX is also dropped from defaults: announcement cadence left 0-1 items inside
+# the default 3-day window across repeated fetches. See MODIFYINGS.md.
+_FORK_RETIRED_SOURCE_NAMES = (
+    "NewsNow 财联社热门",
+    "NewsNow 雪球热门股票",
+    "HKEX Market News",
+)
 _NEWSNOW_DEFAULT_SOURCE_DEFS = [
     {
-        "template_id": "newsnow-cls-hot",
-        "name": "NewsNow 财联社热门",
-        "source_id": "cls-hot",
+        "template_id": "newsnow-cls",
+        "name": "NewsNow 财联社快讯",
+        "source_id": "cls",
         "market": "cn",
-        "description": "NewsNow 财联社热门财经资讯，适合 A 股大盘和题材热点。",
+        "description": "NewsNow 财联社 7x24 快讯（带时间戳），适合 A 股盘中催化与题材热点。",
     },
     {
-        "template_id": "newsnow-xueqiu-hotstock",
-        "name": "NewsNow 雪球热门股票",
-        "source_id": "xueqiu-hotstock",
+        "template_id": "newsnow-cls-depth",
+        "name": "NewsNow 财联社深度",
+        "source_id": "cls-depth",
         "market": "cn",
-        "description": "NewsNow 雪球热门股票，适合捕捉 A 股和港美股散户关注度。",
+        "description": "NewsNow 财联社深度报道（带时间戳），适合 A 股行业与题材背景。",
+    },
+    {
+        "template_id": "newsnow-fastbull",
+        "name": "NewsNow 富途快讯",
+        "source_id": "fastbull",
+        "market": "hk",
+        "description": "NewsNow 富途牛牛 7x24 快讯（带时间戳），适合港股与全球宏观事件。",
+    },
+    {
+        "template_id": "newsnow-mktnews",
+        "name": "NewsNow 财经快讯",
+        "source_id": "mktnews",
+        "market": "global",
+        "description": "NewsNow 财经快讯（带时间戳），补足全球市场英文事件上下文。",
     },
     {
         "template_id": "newsnow-wallstreetcn-quick",
         "name": "NewsNow 华尔街见闻快讯",
         "source_id": "wallstreetcn-quick",
         "market": "cn",
-        "description": "NewsNow 华尔街见闻快讯，适合宏观、商品和市场事件上下文。",
+        "description": "NewsNow 华尔街见闻快讯（带时间戳），适合宏观、商品和市场事件上下文。",
     },
     {
         "template_id": "newsnow-jin10",
         "name": "NewsNow 金十数据",
         "source_id": "jin10",
         "market": "global",
-        "description": "NewsNow 金十数据实时财经消息，适合全球宏观和外盘事件。",
+        "description": "NewsNow 金十数据实时财经消息（带时间戳），适合全球宏观和外盘事件。",
     },
     {
         "template_id": "newsnow-gelonghui",
         "name": "NewsNow 格隆汇事件",
         "source_id": "gelonghui",
         "market": "hk",
-        "description": "NewsNow 格隆汇事件资讯，适合港股和中概股市场上下文。",
+        "description": "NewsNow 格隆汇事件资讯（带时间戳），适合港股和中概股市场上下文。",
     },
 ]
 
@@ -162,6 +204,20 @@ class IntelligenceService:
             "page_size": max(1, min(int(filters.get("page_size") or 50), 100)),
         }
 
+    def _default_source_templates(self) -> List[Dict[str, Any]]:
+        """Templates auto-created by default sources / auto-fetch bootstrap.
+
+        FORK BEHAVIOR (2026-11-27): templates marked ``default_enabled=False``
+        (currently HKEX) remain listable and manually creatable but are excluded
+        from auto bootstrap because their items fail the freshness contract on
+        typical deployments. See MODIFYINGS.md.
+        """
+        return [
+            dict(template)
+            for template in self._builtin_source_templates()
+            if template.get("default_enabled", True)
+        ]
+
     def list_source_templates(self, **filters: Any) -> Dict[str, Any]:
         market = str(filters.get("market") or "").strip().lower()
         source_type = str(filters.get("source_type") or "").strip().lower()
@@ -190,8 +246,12 @@ class IntelligenceService:
         request_fields.setdefault("enabled", False)
         created_count = 0
         items = []
-        for template in self._builtin_source_templates():
-            payload = {key: value for key, value in template.items() if key != "template_id"}
+        for template in self._default_source_templates():
+            payload = {
+                key: value
+                for key, value in template.items()
+                if key not in {"template_id", "default_enabled"}
+            }
             payload.update({key: value for key, value in request_fields.items() if value is not None})
             existing = self.repo.get_source_by_name(str(payload["name"]))
             if existing is not None:
@@ -203,11 +263,16 @@ class IntelligenceService:
         return {"items": items, "created_count": created_count, "total": len(items)}
 
     def ensure_default_sources_enabled(self) -> Dict[str, Any]:
-        """Create missing built-in sources and enable existing built-ins for auto mode."""
+        """Create missing built-in sources and enable existing built-ins for auto mode.
+
+        FORK BEHAVIOR (2026-11-27): retired upstream default feeds
+        (``_FORK_RETIRED_SOURCE_NAMES``) are disabled when an earlier bootstrap
+        created them. See MODIFYINGS.md.
+        """
         created_count = 0
         enabled_count = 0
         errors = []
-        templates = self._builtin_source_templates()
+        templates = self._default_source_templates()
         for template in templates:
             name = str(template["name"])
             try:
@@ -217,12 +282,23 @@ class IntelligenceService:
                         self.repo.update_source_enabled(existing.id, True)
                         enabled_count += 1
                     continue
-                payload = {key: value for key, value in template.items() if key != "template_id"}
+                payload = {
+                    key: value
+                    for key, value in template.items()
+                    if key not in {"template_id", "default_enabled"}
+                }
                 payload["enabled"] = True
                 self.create_source(payload)
                 created_count += 1
             except Exception as exc:
                 errors.append({"source": name, "error": self._sanitize_error(exc)})
+        for retired_name in _FORK_RETIRED_SOURCE_NAMES:
+            try:
+                existing = self.repo.get_source_by_name(retired_name)
+                if existing is not None and existing.enabled:
+                    self.repo.update_source_enabled(existing.id, False)
+            except Exception as exc:
+                errors.append({"source": retired_name, "error": self._sanitize_error(exc)})
         return {
             "created_count": created_count,
             "enabled_count": enabled_count,

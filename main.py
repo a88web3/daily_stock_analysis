@@ -313,7 +313,8 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
   python main.py --dry-run          # 仅获取数据，不进行 AI 分析
   python main.py --stocks 600519,000001  # 指定分析特定股票
   python main.py --stocks sh000016,000300.CSI,930955.CSI  # 指定分析已登记指数（sh/sz 前缀或 .CSI alias）
-  python main.py --portfolio futu   # 使用 Futu 真实正股持仓（覆盖 --stocks）
+  python main.py --portfolio futu   # 使用 Futu 真实持仓（覆盖 --stocks）
+  python main.py --portfolio futu-watchlist  # 使用 Futu 自选分组(FUTU_WATCHLIST_GROUPS)
   python main.py --no-notify        # 不发送推送通知
   python main.py --check-notify     # 检查通知配置，不发送通知
   python main.py --single-notify    # 启用单股推送模式（每分析完一只立即推送）
@@ -344,8 +345,9 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         '--portfolio',
         type=str.lower,
-        choices=('futu',),
-        help='使用券商真实持仓作为股票列表；当前支持 futu，并覆盖 --stocks/STOCK_LIST'
+        choices=('futu', 'futu-watchlist'),
+        help='使用券商数据作为股票列表，覆盖 --stocks/STOCK_LIST；'
+             'futu=真实持仓，futu-watchlist=Futu 自选分组（FUTU_WATCHLIST_GROUPS，默认「特别关注」）'
     )
 
     parser.add_argument(
@@ -668,17 +670,29 @@ def _resolve_portfolio_stock_codes(args: argparse.Namespace) -> Optional[List[st
     portfolio = str(getattr(args, "portfolio", "") or "").strip().lower()
     if not portfolio:
         return None
-    if portfolio != "futu":  # argparse prevents this for CLI callers; keep API callers safe.
+    if portfolio not in {"futu", "futu-watchlist"}:  # argparse guards CLI callers.
         raise ValueError(f"不支持的 portfolio: {portfolio}")
 
-    from src.brokers.futu.portfolio import load_futu_stock_codes
+    if portfolio == "futu":
+        from src.brokers.futu.portfolio import load_futu_stock_codes
+        raw_codes = load_futu_stock_codes()
+    else:
+        from src.brokers.futu.portfolio import load_futu_watchlist_codes
+        raw_codes = load_futu_watchlist_codes()
 
     stock_codes = [
         canonical_stock_code(code)
-        for code in load_futu_stock_codes()
+        for code in raw_codes
         if (code or "").strip()
     ]
-    logger.info("portfolio=futu overrode stocks/STOCK_LIST, using %d real equity position(s)", len(stock_codes))
+    # An empty result is the upstream portfolio-mode contract: callers skip the
+    # per-stock run instead of falling back to STOCK_LIST. Broker/connectivity
+    # failures raise FutuPortfolioError and reach the one-shot caller directly.
+    logger.info(
+        "portfolio=%s overrode stocks/STOCK_LIST, using %d symbol(s)",
+        portfolio,
+        len(stock_codes),
+    )
     return stock_codes
 
 
