@@ -4,6 +4,9 @@
 *.env
 *.env.local
 .env.*.local
+# FORK FIX (2026-11-27): upstream .gitignore's `.env.*` also swallowed the
+# committed config template, so fresh clones had no example file. Re-allow it.
+!.env.example
 
 # 测试文件（可能包含敏感配置）
 # 仅忽略仓库根目录下的临时 test_*.py 脚本；tests/ 目录下的单元测试需要纳入版本控制。

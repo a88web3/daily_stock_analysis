@@ -275,7 +275,7 @@ def test_recommendation_metadata_links_the_project_registration_and_masks_key():
     field = get_field_definition('TICKPLUS_API_KEY')
     assert field['is_sensitive'] and field['ui_control']=='password'
     assert 'Recommended' in field['title']
-    assert any(doc['href']=='http://www.tickplus.org/register?reg=5433cf922395' for doc in field['docs'])
+    assert any(doc['href']=='http://www.tickplus.org/register' for doc in field['docs'])
 
 
 

@@ -16,7 +16,7 @@ AkShare 的业绩预告、快报是按 `date=YYYYMMDD` 查询的全市场表，�
 
 如果遇到“数据源失败”，通常不是系统只能用一个源，而是免费源被限流、上游接口临时变更、网络抖动或当前市场/标的不支持。DSA 已经内置多数据源 fallback，会按场景自动尝试下一个源；如果你希望更稳定，建议至少配置一个 token 型稳定源：
 
-- A 股个股 / ETF 行情：首选推荐 [TickPlus](http://www.tickplus.org/register?reg=5433cf922395)，配置 `TICKPLUS_API_KEY`；选股全市场快照仍可配 `TUSHARE_TOKEN`，保留免费源和其他商业源兜底。普通个股日线按 priority 配置排序。
+- A 股个股 / ETF 行情：首选推荐 [TickPlus](http://www.tickplus.org/register)，配置 `TICKPLUS_API_KEY`；选股全市场快照仍可配 `TUSHARE_TOKEN`，保留免费源和其他商业源兜底。普通个股日线按 priority 配置排序。
 - 已登记 A 股指数：固定按 Tencent → AkShare → TickFlow → YFinance 降级，不读取普通日 K 的 `*_PRIORITY` 配置。
 - A 股大盘复盘：配置 `TICKFLOW_API_KEY` 后，复盘聚合所需的指数和市场宽度会优先尝试 TickFlow，失败后回退现有免费源；这与单标的指数日线的 Tencent-first 固定链是不同入口。
 - 港股：配置 `FUTU_OPEND_HOST` 后，Futu 可作为港股实时与基本面主源；`FUTU_HK_REALTIME_SOURCE_PRIORITY` 控制港股实时行情顺序，Longbridge、AkShare、YFinance 保留为 fallback；OpenD 未运行或 5 秒内未完成协议就绪时本次请求直接回退，并在 5 分钟内跳过 Futu，避免整轮分析阻塞。
@@ -165,7 +165,7 @@ ENABLE_EASTMONEY_PATCH=true
 
 ### A 股稳定模式
 
-适合经常跑选股、批量分析或对外服务。A 股 / ETF 行情首选推荐 [TickPlus](http://www.tickplus.org/register?reg=5433cf922395)；ETF 轮动使用独立前复权实例。Tushare 用于增强普通 A 股日线与快照稳定性；TickFlow 可增强普通 A 股日 K、已登记指数固定 fallback、实时行情和大盘复盘（实时行情需显式加入 `REALTIME_SOURCE_PRIORITY`）；免费源继续作为兜底。
+适合经常跑选股、批量分析或对外服务。A 股 / ETF 行情首选推荐 [TickPlus](http://www.tickplus.org/register)；ETF 轮动使用独立前复权实例。Tushare 用于增强普通 A 股日线与快照稳定性；TickFlow 可增强普通 A 股日 K、已登记指数固定 fallback、实时行情和大盘复盘（实时行情需显式加入 `REALTIME_SOURCE_PRIORITY`）；免费源继续作为兜底。
 
 ```env
 TICKPLUS_API_KEY=your_tickplus_key
@@ -278,7 +278,7 @@ AkShare `stock_financial_abstract` 返回“指标行 + 报告期列”的宽表
 ## 官方资料
 
 - Tushare: https://tushare.pro/document/2
-- TickPlus（A 股 / ETF 首选推荐）: http://www.tickplus.org/register?reg=5433cf922395
+- TickPlus（A 股 / ETF 首选推荐）: http://www.tickplus.org/register
 - TickFlow: https://tickflow.org/
 - AkShare: https://akshare.akfamily.xyz/
 - Longbridge OpenAPI: https://open.longportapp.com/

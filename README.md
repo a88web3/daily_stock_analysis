@@ -2,13 +2,16 @@
 
 # 📈 股票智能分析系统
 
-> **本仓库是 [ZhuLinsen/daily_stock_analysis](https://github.com/ZhuLinsen/daily_stock_analysis) 的衍生版本（MIT License，Copyright © 2026 ZhuLinsen）。**
+> **本仓库是 [ZhuLinsen/daily_stock_analysis](https://github.com/ZhuLinsen/daily_stock_analysis) 的衍生版本（MIT License，Copyright © 2026 ZhuLinsen），定位为本地 AI 驱动的美股 / 港股 / ETF 智能投研系统。**
 > 相对上游的行为差异全部记录在 [MODIFYINGS.md](MODIFYINGS.md)，归属声明见 [NOTICE.md](NOTICE.md)，贡献前请先读 [CONTRIBUTING.md](CONTRIBUTING.md)。
 >
 > | 本 fork 差异 | 说明 |
 > |---|---|
-> | `FUTU_INCLUDE_ETF`（默认 `true`） | `--portfolio futu` 默认纳入 ETF 持仓；设为 `false` 恢复上游“仅正股”契约 |
+> | `FUTU_INCLUDE_ETF`（默认 `true`） | `--portfolio futu` 默认纳入 ETF 持仓；设为 `false` 恢复上游"仅正股"契约 |
+> | `--portfolio futu-watchlist` | 读取富途自选分组作为分析清单（`FUTU_WATCHLIST_GROUPS`，默认「特别关注」），只读 |
+> | 本地推理优先 | MLX / Ollama / LM Studio 等 OpenAI 兼容服务可做主模型；`LLM_REQUEST_TIMEOUT_SECONDS`（默认 360）令慢/挂请求自动降级云端链，而非拖满单股超时。见 `docs/LLM_CONFIG_GUIDE.md` §4b |
 > | `NEWS_INTEL_TRUSTED_CIDRS`（默认空） | 资讯源 SSRF 校验的可选可信网段，用于 fake-IP 代理环境；默认留空即上游严格校验 |
+> | 资讯源默认集换代 | 按"3 天新鲜度 + 必须带时间戳"实测换入财联社快讯/深度、富途快讯、CNBC 等，退役无时间戳的热榜源 |
 >
 > 上游功能、部署方式与支持矩阵以下方原文与 [上游文档](https://github.com/ZhuLinsen/daily_stock_analysis) 为准。
 
@@ -41,18 +44,6 @@
 
 </div>
 
-> [!TIP]
-> 🔎 **不知道选哪只股？** 开源选股 [AlphaSift](https://github.com/ZhuLinsen/alphasift) 每日选股+策略跟踪 → [**免安装在线看今日选股**](https://alphasift.zhulinsen.tech/?lang=zh&utm_source=dsa_readme)
-
-<details open>
-<summary><strong>💖 赞助商 (Sponsors)</strong></summary>
-<table>
-  <tr><td align="center"><a href="https://modelflare.dev/sign-up?utm_source=github&amp;utm_campaign=daily_stock_analysis"><img src="./docs/assets/modelflare_banner_zh.png" alt="Modelflare" width="720"></a><br>感谢 <strong>Modelflare</strong> 赞助本项目！由美国 Havenbyte LLC 运营，满血稳定不掺水，低成本接入 GPT、Claude、Gemini、Grok 及 40+ 图片/视频模型，支持大陆正规商务合作。指定 OpenAI 分组提供 <strong>65% / 75% / 85% 每日缓存命中率保障</strong>；单笔充值 <strong>US$20 解锁 GPT 0.015x</strong>，<strong>US$50 解锁 Claude 0.03x</strong>。<a href="https://modelflare.dev/sign-up?utm_source=github&amp;utm_campaign=daily_stock_analysis">专属链接注册</a></td></tr>
-  <tr><td align="center"><a href="https://console.x6pro.io/register?code=zJ2qSdns"><img src="./docs/assets/x6ai_banner.png" alt="x6.ai" width="720" height="187"></a><br>100+ 模型 $5 包月，Claude 1.9 折、GPT 0.9 折、DeepSeek 5.8 折，首充立减 20%。<a href="https://console.x6pro.io/register?code=zJ2qSdns">专属链接注册</a></td></tr>
-  <tr><td align="center"><a href="https://serpapi.com/github-daily-stock-analysis" target="_blank"><img src="./docs/assets/serpapi_banner_zh.png" alt="轻松抓取搜索引擎上的实时金融新闻数据 - SerpApi" width="300" height="141" style="width: 300px; height: 141px; object-fit: contain;"></a></td></tr>
-</table>
-</details>
-
 
 ## 🖥️ 产品预览
 
@@ -78,8 +69,8 @@
 
 | 类型 | 支持 |
 |------|------|
-| AI 模型 | [Modelflare](https://modelflare.dev/sign-up?utm_source=github&utm_campaign=daily_stock_analysis)、[x6.ai](https://console.x6pro.io/register?code=zJ2qSdns)、Gemini、OpenAI 兼容、DeepSeek、通义千问、Claude、Ollama 本地模型等 |
-| 行情数据 | [TickPlus（推荐）](http://www.tickplus.org/register?reg=5433cf922395)、AkShare、Tushare、Pytdx、Baostock、YFinance、Longbridge |
+| AI 模型 | [Modelflare](https://modelflare.dev/sign-up)、[x6.ai](https://console.x6pro.io/register)、Gemini、OpenAI 兼容、DeepSeek、通义千问、Claude、Ollama 本地模型等 |
+| 行情数据 | [TickPlus（推荐）](http://www.tickplus.org/register)、AkShare、Tushare、Pytdx、Baostock、YFinance、Longbridge |
 | 新闻搜索 | [SerpAPI](https://serpapi.com/github-daily-stock-analysis)、Tavily、Bocha、Brave、MiniMax、SearXNG |
 | 社交舆情 | Stock Sentiment API（Reddit / X / Polymarket，仅美股，可选） |
 
@@ -106,8 +97,8 @@
 
 | Secret 名称 | 说明 | 必填 |
 |------------|------|:----:|
-| `MODELFLARE_KEY` | [Modelflare](https://modelflare.dev/sign-up?utm_source=github&utm_campaign=daily_stock_analysis) API Key，低成本接入全球热门大模型 | **推荐** |
-| `LLM_X6AI_API_KEY` | [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns) API Key，低成本接入 Claude、GPT 等 100+ 模型 | **推荐** |
+| `MODELFLARE_KEY` | [Modelflare](https://modelflare.dev/sign-up) API Key，低成本接入全球热门大模型 | **推荐** |
+| `LLM_X6AI_API_KEY` | [x6.ai](https://console.x6pro.io/register) API Key，低成本接入 Claude、GPT 等 100+ 模型 | **推荐** |
 | `GEMINI_API_KEY` | Google Gemini API Key | 可选 |
 | `ANTHROPIC_API_KEY` | Anthropic Claude API Key | 可选 |
 | `OPENAI_API_KEY` | OpenAI 兼容 API Key（支持 DeepSeek、通义千问等） | 可选 |
@@ -156,7 +147,7 @@
 
 | Secret 名称 | 适用市场 | 说明 |
 |------------|:--------:|------|
-| `TICKPLUS_API_KEY` | A 股 / ETF | [TickPlus（推荐）](http://www.tickplus.org/register?reg=5433cf922395)，日 K、实时行情与名称查询 |
+| `TICKPLUS_API_KEY` | A 股 / ETF | [TickPlus（推荐）](http://www.tickplus.org/register)，日 K、实时行情与名称查询 |
 | `TUSHARE_TOKEN` | A 股 | 提升历史行情稳定性 |
 | `LONGBRIDGE_OAUTH_CLIENT_ID` + `LONGBRIDGE_OAUTH_TOKEN_CACHE_B64` | 港股/美股 | 补齐量比、换手率、PE 等字段 |
 

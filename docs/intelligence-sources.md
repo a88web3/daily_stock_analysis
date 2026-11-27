@@ -55,7 +55,7 @@ NEWSNOW_BASE_URL=https://newsnow.busiyi.world
 
 - 验证基础可达性和返回格式：
   ```bash
-  curl -sS "${NEWSNOW_BASE_URL}/api/s?id=cls-hot" | python -c "import sys, json; data=json.load(sys.stdin); assert isinstance(data, dict) and isinstance(data.get('items'), list); print('OK')"
+  curl -sS "${NEWSNOW_BASE_URL}/api/s?id=cls" | python -c "import sys, json; data=json.load(sys.stdin); assert isinstance(data, dict) and isinstance(data.get('items'), list); print('OK')"
   ```
 - 详细字段兼容性可参考自动化测试：`test_newsnow_source_fetches_json_items`，涵盖 `status`、`id`、`items[].title`、`items[].url`/`mobileUrl`、`items[].pubDate`/`items[].extra.date` 等字段
 - **部署实例不在自动化上线保障范围内**；如果依赖公开示例实例，部署前务必在实际生产环境执行上述验证
@@ -89,18 +89,28 @@ NEWS_INTEL_AUTO_FETCH_ENABLED=true
 NewsNow 不是 RSS，而是一个聚合热点平台。DSA 直接按 HTTP API 读取它的 JSON 返回，不需要 MCP：
 
 ```text
-GET {NEWSNOW_BASE_URL}/api/s?id=cls-hot
+GET {NEWSNOW_BASE_URL}/api/s?id=cls
 ```
 
-本 PR 先接入以下财经相关默认源，保证流程能从“源配置 -> 拉取 -> 落库 -> 分析读取”跑通：
+本 fork 默认接入以下带时间戳的快讯源（选择判据见下）：
 
-- `cls-hot`：财联社热门，偏 A 股和题材热点。
-- `xueqiu-hotstock`：雪球热门股票，偏个股关注度。
-- `wallstreetcn-quick`：华尔街见闻快讯，偏宏观、商品和市场事件。
-- `jin10`：金十数据，偏全球宏观和外盘事件。
-- `gelonghui`：格隆汇事件，偏港股和中概股上下文。
+- `cls`：财联社 7x24 快讯（带 pubDate），A 股盘中催化与题材热点。
+- `cls-depth`：财联社深度报道（带 pubDate），行业与题材背景。
+- `wallstreetcn-quick`：华尔街见闻快讯（带 pubDate），宏观、商品和市场事件。
+- `jin10`：金十数据（带 pubDate），全球宏观和外盘事件。
+- `gelonghui`：格隆汇事件（带 pubDate），港股和中概股上下文。
+- `fastbull`：富途 7x24 快讯（带 pubDate），港股与全球宏观。
+- `mktnews`：财经快讯（带 pubDate），全球市场英文事件补充。
 
-如果需要更多国内平台，可以继续通过 `POST /sources` 手动添加 NewsNow 源，`source_type=newsnow`，`url` 填 `https://<your-newsnow>/api/s?id=<source_id>`。如果更偏好 RSS，也可以用 RSSHub 等合规 RSS 源继续按 `source_type=rss` 接入。
+> 选型判据（本 fork 2026-11-27 实测，务必按此标准评估新增源）：分析侧读取资讯池时按 `published_at`
+> 做 3 天新鲜度过滤，**没有可用时间戳的条目永远不会进入分析上下文**。因此以下类型不适合作为默认源：
+> - **热榜/榜单类**（如 `xueqiu-hotstock`、各类 `*-hot`）：返回的是排名条目，`items[].title` 常为股票名而非新闻，无时间戳；
+> - **实例不稳定的源**：公共示例实例对部分 id 返回空 `items` 或 403，新增前应先用健康检查命令确认 `items` 非空且含 `pubDate`/`extra.date`；
+> - **公告级低频 RSS**（HKEX、SEC）：内容权威但更新稀疏，多数条目落在窗口外，保留为手动模板而非默认启用。
+>
+> 本 fork 的 bootstrap 会自动**禁用**早期部署遗留的 `cls-hot`、`xueqiu-hotstock`、`HKEX Market News`（幂等，可手动重新启用）。
+
+如果需要更多国内平台，可以继续通过 `POST /sources` 手动添加 NewsNow 源，`source_type=newsnow`，`url` 填 `https://<your-newsnow>/api/s?id=<source_id>`。如果更偏好 RSS，也可以用 RSSHub 等合规 RSS 源继续按 `source_type=rss` 接入（例如本 fork 默认已含 CNBC Finance RSS，带可靠 pubDate）。
 
 ## 后续接入建议
 

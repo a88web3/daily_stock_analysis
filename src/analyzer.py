@@ -13,6 +13,7 @@ A股自选股智能分析系统 - AI分析层
 import json
 import logging
 import math
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -3800,6 +3801,21 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
     ) -> Union[Tuple[str, str, Dict[str, Any]], GenerationResult]:
         """Compatibility wrapper around the configured generation backend."""
         raise_if_stock_cancelled()
+        # FORK BEHAVIOR (2026-11-27): inject LLM_REQUEST_TIMEOUT_SECONDS as the
+        # per-request wall-clock budget when explicitly configured and the
+        # caller did not set one, so a slow local deployment (e.g. MLX prefill
+        # storms) fails into the configured fallback model chain instead of
+        # consuming the whole per-stock timeout. Unset = upstream pass-through
+        # (generation_config forwarded unchanged). See MODIFYINGS.md.
+        if generation_config.get("timeout") in (None, ""):
+            _timeout_raw = (os.getenv("LLM_REQUEST_TIMEOUT_SECONDS") or "").strip()
+            if _timeout_raw:
+                try:
+                    _req_timeout = float(_timeout_raw)
+                except ValueError:
+                    _req_timeout = 0.0
+                if _req_timeout > 0:
+                    generation_config = {**generation_config, "timeout": _req_timeout}
         preflight_error = self.get_generation_backend_config_error()
         if preflight_error is not None and not self._can_use_generation_fallback(preflight_error):
             raise preflight_error

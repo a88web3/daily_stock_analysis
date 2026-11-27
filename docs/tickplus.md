@@ -1,6 +1,6 @@
 # TickPlus 接入（A 股 / ETF 首选推荐）
 
-[注册 TickPlus](http://www.tickplus.org/register?reg=5433cf922395)，在控制台获取自己的 API Key。
+[注册 TickPlus](http://www.tickplus.org/register)，在控制台获取自己的 API Key。
 这是项目合作推广链接；注册归属和返佣规则以平台确认为准。
 
 ```dotenv

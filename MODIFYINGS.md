@@ -105,32 +105,116 @@ reserved rejection cases, with the variable unset.
 
 ---
 
-## 3. Documentation
+## 3. `LLM_REQUEST_TIMEOUT_SECONDS` — per-request wall-clock cap for the fallback chain
 
-`docs/full-guide.md` (the Futu holdings-import contract paragraph) has been
-updated to describe the `FUTU_INCLUDE_ETF` switch and the allowed security-type
-set in both modes. `.env.example` documents both new variables, and
-`README.md` carries a fork banner pointing to this file and `NOTICE.md`.
+**Files:** `src/analyzer.py`, `docs/LLM_CONFIG_GUIDE.md`
 
-Unchanged upstream documents — including `AGENTS.md` and the rest of `docs/` —
-still describe upstream behavior, since this fork's delta is limited to the two
-switches above.
+**Upstream behavior.** The main analysis path builds `generation_config` with
+only `temperature` / `max_output_tokens`. The model-fallback loop reads
+`generation_config.get("timeout")`, which is therefore always `None`, so no
+per-request timeout reaches LiteLLM. With a cloud API that is fine (requests
+finish in seconds). With a **local-first** route (e.g. an MLX / llama.cpp /
+vLLM server) a slow or stalled deployment consumes the whole per-stock budget
+(`PER_STOCK_TIMEOUT_SECONDS`, default 300) and the stock gets cancelled
+instead of falling back to the cloud model.
+
+**Fork behavior.** `_call_litellm()` injects `timeout =
+LLM_REQUEST_TIMEOUT_SECONDS` (default **240**, `0` disables = upstream
+behavior) into `generation_config` when the caller did not set one explicitly.
+Callers that pass their own timeout are untouched.
+
+**Failure semantics.** Request timeout raises inside the LiteLLM call, the
+fallback loop catches it per model and proceeds to the next entry of
+`LITELLM_MODEL → LITELLM_FALLBACK_MODELS`. Streaming is included: LiteLLM
+enforces the timeout on the whole request, and mid-stream stalls end the
+attempt rather than hanging.
+
+**Measured basis (2026-11-27, M5 Max / 64 GB, 27B-4bit).** Healthy decode is
+~11 tok/s; a realistic DSA prompt (~2.5k input / ~0.7k output tokens) finishes
+in 60–90 s. 240 s therefore tolerates several-fold slowdown before handing off
+to the cloud. Observed pathology: after ~3 days of uptime, decode degraded to
+1.3–4.4 tok/s (APC / Metal accumulation); a service restart fully restored
+speed while A/B testing ruled out the `--kv-bits 8` quantization. Operational
+guidance (health probe, restart procedure, weekly refresh) is documented in
+`docs/LLM_CONFIG_GUIDE.md` §4b.
 
 ---
 
-## 4. Not modified
+## 4. `--portfolio futu-watchlist` — import Futu watchlist groups
+
+**Files:** `src/brokers/futu/portfolio.py`, `main.py`
+
+**Upstream behavior.** The only broker-driven stock list was real positions
+(`--portfolio futu`). Users maintaining a watchlist inside the Futu app had to
+duplicate it manually in `STOCK_LIST`.
+
+**Fork behavior.** `load_futu_watchlist_codes()` reads security groups through
+the read-only quote APIs `get_user_security_group` / `get_user_security`.
+`FUTU_WATCHLIST_GROUPS` (comma-separated group names) selects the groups;
+unset defaults to `特别关注`. An unknown group name fails explicitly and lists
+the available groups rather than silently returning nothing.
+
+**Boundary differences from position import.** Futu groups routinely contain
+options, futures and template placeholders, so classification runs with
+`strict=False`: unclassifiable or non-convertible codes are logged and skipped.
+Position import keeps upstream's fail-fast contract unchanged (`strict=True`).
+Same A/HK/US market scope, same `FUTU_INCLUDE_ETF` switch, read-only.
+
+---
+
+## 5. News/intelligence source defaults — freshness-audited feed set
+
+**Files:** `src/services/intelligence_service.py`, `docs/intelligence-sources.md`
+
+**Upstream defaults.** Three built-in templates were created enabled by default.
+
+**Audit result (2026-11-27, this deployment).** Analysis loads the persisted
+pool with a 3-day freshness filter (`published_at` not null, within window).
+Measured against that contract: feeds without any date field in the payload
+(including the retired upstream `cls-hot` hot-list and stock leaderboards)
+contribute **zero** rows no matter how often they are fetched; sparse
+announcement-grade feeds (HKEX, SEC) mostly fall outside the window. Several
+replacements were verified live with reliable timestamps.
+
+**Fork defaults.** `cls-hot` and `xueqiu-hotstock` are retired and automatically
+**disabled** on bootstrap when an earlier deployment created them. Added to
+defaults: 财联社快讯 / 财联社深度 / 富途快讯 / 财经快讯 (timetagged 7x24
+flashes), CNBC Finance RSS (verified pubDates); HKEX stays a manual template.
+Bootstrap behavior for enabled templates is unchanged; the retired-source
+disable step is fork-only and idempotent.
+
+**Invariant kept.** fail-open fetching, URL dedup, SSRF validation (see §2),
+retention cleanup, and the rule that a dead source never blocks the analysis
+pipeline.
+
+---
+
+## 6. Documentation
+
+`docs/full-guide.md` carries the Futu holdings/watchlist contract (ETF switch,
+strict semantics); `docs/LLM_CONFIG_GUIDE.md` §4b documents OpenAI-compatible
+local servers (MLX / LM Studio / llama.cpp / vLLM) with the measured
+performance baseline, health probe and restart guidance;
+`docs/intelligence-sources.md` keeps upstream source-type documentation, with
+this fork's default-set changes recorded here. `.env.example` documents every
+new variable, and `README.md` carries a fork banner pointing to this file and
+`NOTICE.md`.
+
+---
+
+## 7. Not modified
 
 The following were examined and deliberately left at upstream behavior:
 
-- LLM routing, generation parameters and JSON-repair fallback
+- LiteLLM call semantics beyond the timeout injection (§3); JSON-repair retry
 - market data provider priority and fallback chain
 - notification channels (Telegram / WeCom / Feishu / email)
 - report rendering, including currency labels and missing-value display
 - screening, backtest, persistence and scheduling layers
 
-Runtime configuration for a specific deployment (API keys, watchlist, ports,
-notification targets) lives in `.env`, which is git-ignored and not part of this
-fork's code delta.
+Runtime configuration for a specific deployment (API keys, model ids, ports,
+notification targets) lives in `.env`, which is git-ignored and not part of
+this fork's code delta.
 
 ---
 

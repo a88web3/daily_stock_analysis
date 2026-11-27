@@ -8,7 +8,7 @@
 
 1. Windows 或 macOS 电脑。
 2. 一个模型服务密钥（Key），可按需选择服务商：
-   - [Modelflare](https://modelflare.dev/sign-up?utm_source=github&utm_campaign=daily_stock_analysis) / [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns)：聚合平台，适合在一个平台切换多种全球主流模型。
+   - [Modelflare](https://modelflare.dev/sign-up) / [x6.ai](https://console.x6pro.io/register)：聚合平台，适合在一个平台切换多种全球主流模型。
    - 也支持 DeepSeek、Gemini、OpenAI、Anthropic、AIHubMix、Anspire Open 等模型服务，按需选择即可。
 3. 想分析的股票代码，例如 `600519,hk00700,AAPL`。
 
@@ -51,7 +51,7 @@ macOS 用户升级前建议先在客户端设置里导出一次配置备份。
 
 ### 方案 A：Modelflare（或 x6.ai 等聚合平台）
 
-1. 在所选平台（如 [Modelflare](https://modelflare.dev/sign-up?utm_source=github&utm_campaign=daily_stock_analysis) 或 [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns)）注册 / 登录后创建 API Key。
+1. 在所选平台（如 [Modelflare](https://modelflare.dev/sign-up) 或 [x6.ai](https://console.x6pro.io/register)）注册 / 登录后创建 API Key。
 2. 回到客户端，在快速添加渠道里选择对应模板（如 `Modelflare（聚合平台）` 或 `x6.ai（聚合平台）`）。
 3. 粘贴 API Key。
 4. 模型名选择控制台里已开通的模型（或点「获取模型」选择）；不确定就先选控制台推荐模型。
@@ -59,8 +59,8 @@ macOS 用户升级前建议先在客户端设置里导出一次配置备份。
 
 ### 可选方案：AIHubMix / Anspire Open
 
-1. [AIHubMix](https://inferera.com/?aff=CfMq)：在快速添加渠道里选择 `AIHubmix（聚合平台）`，粘贴 API Key 并选择账号已开通的模型，保存后点击测试连接。
-2. [Anspire Open](https://open.anspire.cn/dsa?share_code=QFBC0FYC)：在快速添加渠道里选择 `Anspire Open`，粘贴 API Key 并选择账号已开通的模型，保存后点击测试连接。
+1. [AIHubMix](https://aihubmix.com)：在快速添加渠道里选择 `AIHubmix（聚合平台）`，粘贴 API Key 并选择账号已开通的模型，保存后点击测试连接。
+2. [Anspire Open](https://open.anspire.cn)：在快速添加渠道里选择 `Anspire Open`，粘贴 API Key 并选择账号已开通的模型，保存后点击测试连接。
 
 看到测试成功，就继续下一步。
 

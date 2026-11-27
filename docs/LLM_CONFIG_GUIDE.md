@@ -22,7 +22,7 @@
 1. **【新手小白】** "我只想赶紧把系统跑起来，越简单越好！" -> [指路【方式一：极简单模型配置】](#方式一极简单模型配置适合新手)
 2. **【进阶用户】** "我有好几个 Key，想配置备用模型，还要改自定义网址(Base URL)。" -> [指路【方式二：渠道(Channels)模式配置】](#方式二渠道channels模式配置适合进阶多模型)
 3. **【高玩老手】** "我要做复杂的负载均衡、请求路由、甚至多异构平台高可用！" -> [指路【方式三：YAML 高级配置】](#方式三yaml-高级配置适合老手自定义)
-4. **【本地模型】** "我想用 Ollama 本地模型！" -> [指路【示例 4：使用 Ollama 本地模型】](#示例-4使用-ollama-本地模型)
+4. **【本地模型】** "我想用 Ollama / MLX / LM Studio 本地模型！" -> [指路【示例 4：使用本地模型（Ollama / MLX / LM Studio）】](#示例-4使用本地模型ollama--mlx--lm-studio)
 5. **【视觉模型】** "我想用图片识别股票代码！" -> [指路【扩展功能：看图模型(Vision)配置】](#扩展功能看图模型-vision-配置)
 
 ---
@@ -135,7 +135,9 @@ DEEPSEEK_API_KEY=sk-xxxxxxxxxxxxxxxx
 GEMINI_API_KEY=AIzac...
 ```
 
-### 示例 4：使用 Ollama 本地模型
+### 示例 4：使用本地模型（Ollama / MLX / LM Studio）
+
+#### 4a. Ollama（原生协议）
 ```env
 # Ollama 无需 API Key，本地运行 ollama serve 后即可使用
 OLLAMA_API_BASE=http://localhost:11434
@@ -144,13 +146,37 @@ LITELLM_MODEL=ollama/qwen3:8b
 
 > **重要**：Ollama 必须使用 `OLLAMA_API_BASE` 配置，**不要**使用 `OPENAI_BASE_URL`，否则系统会错误拼接 URL（如 404、`api/generate/api/show`）。远程 Ollama 时，将 `OLLAMA_API_BASE` 设为实际地址（如 `http://192.168.1.100:11434`）。当前依赖约束为 `litellm>=1.80.10,!=1.82.7,!=1.82.8,<1.99.0`（与 requirements.txt 一致）。
 
+#### 4b. OpenAI 兼容的本地服务（MLX / LM Studio / llama.cpp server / vLLM）
+
+Apple Silicon 上的 `mlx_lm.server`、`mlx_vlm.server`、LM Studio 内置 server、`llama-server`、vLLM 等都提供标准 `/v1/chat/completions` 接口，走 `openai` 协议渠道即可接入，通常无需真实 API Key（填任意非空占位值）：
+
+```env
+# 渠道模式（推荐，可配降级链）
+LLM_CHANNELS=localstudio,dashscope,deepseek
+LLM_LOCALSTUDIO_PROTOCOL=openai
+LLM_LOCALSTUDIO_BASE_URL=http://192.168.0.10:8000/v1   # 局域网内 Mac Studio / 本机填 127.0.0.1
+LLM_LOCALSTUDIO_API_KEY=local                          # 本地服务无鉴权时填占位值即可
+LLM_LOCALSTUDIO_MODELS=mlx-community/Qwen3.6-27B-OptiQ-4bit
+LITELLM_MODEL=openai/mlx-community/Qwen3.6-27B-OptiQ-4bit
+LITELLM_FALLBACK_MODELS=openai/auto,deepseek/deepseek-flash  # 本地失败/超时 → 云端自动降级
+LLM_REQUEST_TIMEOUT_SECONDS=240                        # 单次请求墙钟上限，触发降级而非拖满单股超时
+```
+
+**本地优先的实操要点（本 fork 已验证）**：
+
+1. **降级链必须有**：本地服务重启加载模型（数分钟）或机器休眠时，`LITELLM_FALLBACK_MODELS` 保证分析不中断。链路按顺序逐个尝试，前一个失败/超时才切下一个。
+2. **`LLM_REQUEST_TIMEOUT_SECONDS` 是本地优先的关键**：上游不在主分析路径下发 per-request 超时；本地推理速度方差大（上下文长度、Metal 内存状态、APC 缓存命中率），若不设单次上限，慢请求会拖满 `PER_STOCK_TIMEOUT_SECONDS`（默认 300）导致整只股票被取消而不会降级。本 fork 在 `_call_litellm` 入口注入该值（见 MODIFYINGS.md）。
+3. **速度预期**：Apple Silicon（M 系 Max/Ultra，64GB 级）跑 27B-4bit 级模型，健康状态 prefill 约 70-80 tok/s、decode 约 10-12 tok/s，单次完整分析（prompt 约 2500 tok / 输出约 700 tok）约 60-90 秒，与中档云端模型同量级。若 decode 掉到个位数 tok/s 且短请求正常，通常是服务长时间运行后的累积退化（APC 磁盘缓存 / Metal 内存碎片），**重启服务即可恢复**，不必改参数；建议为常驻服务配置周期性重启（如每周一次 launchd kickstart）。
+4. **远程主机注意**：Base URL 指向局域网其他机器时（非 127.0.0.1/localhost），LiteLLM 渠道空 API Key 会被安全校验跳过，务必给 `LLM_LOCALSTUDIO_API_KEY` 填占位值；跨机传输无加密，仅限受信内网使用。
+5. **流式与工具调用**：本地 27B 级模型 JSON 输出稳定性低于云端旗舰，若频繁出现 `invalid_json`，优先在 `LITELLM_MODEL` 换成云端模型、把本地留给大盘复盘/问股等轻上下文场景。
+
 ### Anspire Open legacy 兼容示例
 
 现有 Anspire 搜索与 LLM 共用 Key 的兼容路径继续保留。以下为配置示例，模型与网关可用性以账号权限和 Anspire 控制台为准；可在 Web 设置页点击“测试连接”确认。
 
 ```env
 # Anspire Open API Keys（支持多个，逗号分隔）
-# 获取: https://open.anspire.cn/dsa?share_code=QFBC0FYC
+# 获取: https://open.anspire.cn
 # 满足默认优先级条件时，系统会复用该 Key 处理搜索与 LLM（仅限示例兜底路径）。
 # 示例模型：Doubao-Seed-2.0-lite；示例网关：https://open-gateway.anspire.cn/v6
 ANSPIRE_API_KEYS=sk-xxxxxxxxxxxxxxxx
@@ -205,7 +231,7 @@ ANSPIRE_API_KEYS=sk-xxxxxxxxxxxxxxxx
 - OpenAI Compatible 规范（LiteLLM）：<https://docs.litellm.ai/docs/providers/openai_compatible>
 - OpenAI 官方：<https://platform.openai.com/docs/api-reference/chat>
 - DeepSeek 官方：<https://api-docs.deepseek.com/>
-- Anspire Open：<https://open.anspire.cn/dsa?share_code=QFBC0FYC>
+- Anspire Open：<https://open.anspire.cn>
 - 阿里百炼 DashScope 兼容模式：<https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope>
 - Moonshot / Kimi 官方：<https://platform.moonshot.ai/docs/guide/compatibility>
 - Anthropic 官方：<https://docs.anthropic.com/en/api/messages>
@@ -226,7 +252,7 @@ ANSPIRE_API_KEYS=sk-xxxxxxxxxxxxxxxx
 
 ### 示例：Modelflare
 
-[注册 Modelflare](https://modelflare.dev/sign-up?utm_source=github&utm_campaign=daily_stock_analysis)，在控制台创建 API Key 后配置：
+[注册 Modelflare](https://modelflare.dev/sign-up)，在控制台创建 API Key 后配置：
 
 ```env
 MODELFLARE_KEY=sk-xxx
