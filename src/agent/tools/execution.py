@@ -340,13 +340,38 @@ def _validated_chat_tool_identity(stock_scope: Any, value: str, registry: Any) -
     return _validated_chat_tool_target(stock_scope, value, registry).identity
 
 
+def _strip_us_suffix_variant(value: str) -> Optional[str]:
+    """Return the bare ticker for Yahoo-style ``TQQQ.US`` tokens (DSA-24).
+
+    The parser treats ``TQQQ.US`` as a distinct canonical id, so an LLM that
+    echoes Yahoo-formatted symbols would be rejected by an otherwise matching
+    US scope. Only an unambiguous ``<TICKER>.US`` form is retried; the fallback
+    identity must still pass the strict membership check.
+    """
+    text = value.strip()
+    if text.upper().endswith(".US") and text.count(".") == 1:
+        bare = text[:-3].strip()
+        if re.fullmatch(r"[A-Z]{1,5}", bare.upper()):
+            return bare
+    return None
+
+
 def _validated_chat_tool_target(stock_scope: Any, value: str, registry: Any) -> ToolStockAccess:
     from src.agent.stock_scope import StockIdentity
     from src.services.stock_list_parser import _normalize_index_key, parse_analysis_target
 
     if registry is None or not isinstance(value, str) or not value.strip():
         raise ValueError("Tool target cannot be validated")
-    target = parse_analysis_target(value, registry)
+    target = None
+    try:
+        target = parse_analysis_target(value, registry)
+    except ValueError:
+        # ``US.TQQQ``-style or unsupported tokens: retry once with the
+        # prefix/suffix variant before declaring the identity unusable.
+        bare = _strip_us_suffix_variant(value)
+        if bare is None:
+            raise
+        target = parse_analysis_target(bare, registry)
     requested = StockIdentity.from_target(target, registry)
     if requested not in stock_scope.identities:
         # Detect a requested accepted index that has silently become a stock.
@@ -355,6 +380,21 @@ def _validated_chat_tool_target(stock_scope: Any, value: str, registry: Any) -> 
                                               _normalize_index_key(item.canonical_id)}
                for item in stock_scope.identities):
             raise ValueError("Accepted Chat identity changed in execution registry")
+        # DSA-24: accept Yahoo-style ``TQQQ.US`` when the bare ticker is in scope.
+        bare = _strip_us_suffix_variant(value)
+        if bare is not None:
+            alt_target = parse_analysis_target(bare, registry)
+            alt_requested = StockIdentity.from_target(alt_target, registry)
+            if alt_requested in stock_scope.identities:
+                accepted = next(
+                    item for item in stock_scope.identities if item == alt_requested
+                )
+                identity = replace(
+                    accepted, stock_name=accepted.stock_name or alt_requested.stock_name
+                )
+                return ToolStockAccess(
+                    identity, replace(alt_target, raw_input=identity.stock_code)
+                )
         raise LookupError("Tool call is outside the accepted Chat scope")
     accepted = next(item for item in stock_scope.identities if item == requested)
     identity = replace(accepted, stock_name=accepted.stock_name or requested.stock_name)

@@ -115,7 +115,16 @@ _OPERATIONS = re.compile(r"换成|改看|切换到|分析|看看|研究|诊断|�
 _SWITCHES = {"换成", "改看", "切换到"}
 _CLAUSE = re.compile(r"[，。！？!?；;,\n]")
 _ASIDE = re.compile(r"[，。！？!?；;,\n]|顺带|顺便|另外|然后|并(?:且)?(?:比较|对比)")
-_OBJECT_QUESTION = re.compile(r"\s*(?:现在|目前|当前)?(?:还)?(?:(?:能|可以|适合|值得)(?:买|卖|持有|投资)|(?:有)?什么|怎么样|如何)")
+_OBJECT_QUESTION = re.compile(
+    # DSA-24: 主语后置的常见疑问谓语必须参与目标绑定，否则 “SOXL 走势如何”
+    # 这类明确带代码的问句会落到 maintain，active 丢失后 strict scope 变空，
+    # 行情/历史/技术工具全部被 stock_scope_violation 拦截。
+    r"\s*(?:现在|目前|当前|最近|近期)?(?:还)?(?:"
+    r"(?:能|可以|适合|值得)(?:买|卖|持有|投资)"
+    r"|(?:有)?什么"
+    r"|(?:走势|行情|表现|情况|技术面|基本面)?(?:怎么样|如何|怎样)"
+    r")"
+)
 
 
 def _qualification(text: str, operation) -> tuple[str, str]:
