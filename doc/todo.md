@@ -219,7 +219,6 @@
 
 新登记问题（合并入 P1，不重复已有任务）：
 
-- [ ] **DSA-25 | READY | 回测运行同步阻塞**：`POST /api/v1/backtest/run` 全量/单标的回测同步执行（实测 600519 单标的 ~150s），HTTP 连接超时（90s）导致前端「回测失败」假象。修复：复用 `submit_background_task` 台账模式（同 DSA-22）异步化 + 进度/终态可查；保留 force/窗口参数语义。验收：前端点击回测不再依赖长连接、可查状态、结果与同步路径一致。
 
 ### 最终全功能回归（2026-11-28 19:5x–20:0x，独占运行）
 
@@ -229,3 +228,9 @@
 - 本轮相对基线 **+70 passed**（新增测试：stage budget 9、pagination 4、market ctx dedup 4、api error handler 6、scope recovery 13、ledger 9、契约 2、其余 P0 套件）。
 - 施工期间自查发现并已修复的唯一自引入回归：`tests/conftest.py` 锁隔离 fixture 曾无条件覆盖 `market_review_lock_path`，破坏 `test_relative_database_path_lock_follows_cwd` 的 cwd 语义断言；已改为仅重定向「会落到本 checkout data/ 目录的桩配置锁」，该用例及 246 项邻接测试恢复通过，最终全量确认零新增失败。
 - 中途一次全量出现的 `test_multi_agent scope` 收集/失败为**并行 git stash 竞态**（stash 期间源码临时还原导致新测试 import 失败），独占重跑后确认与代码无关。教训已落实：全量回归期间禁止并行改动工作树。
+
+**DSA-25 回测运行同步阻塞 — COMPLETED（2026-11-28 21:3x）**
+
+- 改动：`POST /api/v1/backtest/run` 改为 202+`task_id`（复用 DSA-22 已验证的 `submit_background_task` 模式，参数校验保持同步 400）；新增 `GET /backtest/run/{task_id}` 轮询状态与类型化结果（结果契约漂移降级为可诊断 error，不 500）；前端 `backtestApi.run()` 内部改为提交+3s 轮询（15min 上限），**对外签名不变**，页面零改动，并支持 onTick 进度回调。
+- 真实端到端验收（重载后）：提交 **5.4ms 返回 202**（此前同步 ~150s 顶穿 30s axios 超时造成假失败）；轮询 processing(10) → ~110s 后 completed(100)，result 与同步路径一致（processed=6/saved=6/insufficient=6，非交易日语义正确）；未知 task 返回 404 `backtest_run_task_not_found` 并说明重启丢失语义。
+- 测试：`tests/test_backtest_async_run.py` 8 passed；回测全族（service/engine/summary/compat/async）**112 passed**；`tsc --noEmit` 干净；前端 `BacktestPage.test.tsx` 21 passed；`npm run build` 成功并已刷新 `static/`（未追踪，按既有构建部署方式，不入库）。

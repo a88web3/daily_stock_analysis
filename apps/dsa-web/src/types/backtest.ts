@@ -30,6 +30,25 @@ export interface BacktestRunResponse {
   diagnostics?: Record<string, unknown>;
 }
 
+/** DSA-25: async submission receipt (POST /backtest/run now returns 202). */
+export interface BacktestRunAccepted {
+  taskId: string;
+  traceId: string;
+  status: string;
+  message: string;
+}
+
+/** DSA-25: pollable status for an async backtest run. */
+export interface BacktestRunTaskStatus {
+  taskId: string;
+  traceId?: string;
+  status: 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled' | string;
+  progress: number;
+  message?: string | null;
+  error?: string | null;
+  result?: BacktestRunResponse | null;
+}
+
 // ============ Result Item ============
 
 export interface BacktestResultItem {

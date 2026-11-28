@@ -36,6 +36,27 @@ class BacktestRunResponse(BaseModel):
     diagnostics: Dict[str, Any] = Field(default_factory=dict, description="回测筛选与诊断信息")
 
 
+class BacktestRunAccepted(BaseModel):
+    """DSA-25: async submission receipt for the backtest run task."""
+
+    task_id: str
+    trace_id: str
+    status: str = Field("pending", description="pending / processing")
+    message: str = Field("回测任务已加入队列", description="受理说明")
+
+
+class BacktestRunTaskStatus(BaseModel):
+    """DSA-25: pollable status for an async backtest run."""
+
+    task_id: str
+    trace_id: Optional[str] = None
+    status: str = Field(..., description="pending / processing / completed / failed / cancelled")
+    progress: int = 0
+    message: Optional[str] = None
+    error: Optional[str] = None
+    result: Optional[BacktestRunResponse] = None
+
+
 class BacktestResultItem(BaseModel):
     analysis_history_id: int
     code: str
