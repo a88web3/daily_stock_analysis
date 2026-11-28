@@ -96,10 +96,15 @@ static/
 docs/specs/
 
 # fork-local (a88web3): test scratch dirs and private review docs
+# 注意：``doc/todo.md`` 是本 fork 唯一的活跃施工入口，必须入库。
+# macOS 默认大小写不敏感，任何形如 ``ToDo.md`` 的模式都会连 ``doc/todo.md``
+# 一起忽略（git check-ignore 已确认），因此不能靠大小写区分；这里改用否定规则
+# 显式放行活跃入口，历史遗留的大写副本仍被忽略。
 .pytest-*/
 .pytest-tmp/
 .pytest-clean*/
 PROJECT_REVIEW.md
 ToDo.md
+!doc/todo.md
 *.tmpbak
 .git.bak-shallow

@@ -1,0 +1,231 @@
+# 滚动施工清单：性能、数据源及生产稳定性
+
+审查时间：2026-11-28 08:56 HKT；基线 `28d13dd`。唯一活跃施工入口，取代原 `docs/ToDo.md` / `doc/ToDo.md`。本次仅审查，不修改生产服务、配置或数据。
+
+## 1. 现场故障证据
+
+| 现象 | 最新日志证据 | 判断 |
+|---|---|---|
+| 宁德时代 18% 卡住 | 11-27 21:56:04 提交；21:57:35 日线完成（91.32s）；21:57:40 腾讯行情成功；21:57:44 开始 `ak.stock_cyq_em`，截至次日 08:55 未见返回或终态 | 超过 10 小时，最后可见阻塞点为东财筹码 |
+| A 股大盘复盘 | 11-28 08:41:09 开始获取指数；08:41:12 efinance JSON 失败，08:55 未见终态 | 指数 fallback 待定位；新浪指数调用亦无显式超时包装 |
+| 美股普通分析慢 | 08:36:27 开始 LLM，08:37:46 `openai/auto` invalid_json，08:38:24 deepseek-flash fallback 成功 | 模型阶段 117.08s，非单纯行情问题 |
+| Agent 消耗高 | 08:43:58 完成 126.4s / 312439 tokens；08:47:09 完成 297.3s / 403076 tokens；08:54:26 完成 143s / 367949 tokens | 累计 token，需区分输入输出及缓存；有重复取数证据 |
+| 页面仍响应 | 08:53–08:55 每约 30s 请求任务、历史、自选相关七个接口，HTTP 200 | 不是整体 API 宕机，优先处理后端阻塞 |
+
+## 2. 数据源健康与替代方案
+
+状态来自实际运行日志而非供应商全网可用性保证。未重新发起付费请求或外部独立在线探针。所有替代须实测对应市场、权限、字段、时间戳和复权口径后启用。
+
+| 能力/来源 | 当前证据 | 优先替代/处理 |
+|---|---|---|
+| efinance（东财日线） | 300750 经 SSL EOF、多次重试，61.88s 后失败 | 验证现有 Futu OpenD、Pytdx、Baostock A 股日线权限；AkShare 新浪备选；避免同一东财上游叠加重试 |
+| AkShare 东财/新浪日线 | 东财失败后新浪成功，总耗时 29.43s | 保留新浪备选，按 endpoint 独立统计健康 |
+| 腾讯实时行情 | 300750 4.74s 成功，多只 A 股成功 | A 股优先候选，检查报价日期/时间而非将旧收盘当实时 |
+| AkShare 东财筹码 | 300750 未返回；美/港股、ETF 不支持 | A 股可选能力有界超时后跳过；无等价替代时明确缺失，不能虚构筹码 |
+| A 股指数 | efinance JSON 失败，后续无完成证据 | 验证已有腾讯/新浪/东财单股/TickFlow 指数专用路由；保持 canonical ID |
+| A 股全市场快照 | 00:15 sina 超时、efinance JSON 失败、akshare_em 断连；00:16:50 em_datacenter 成功 5221 行 | 验证 em_datacenter 覆盖率、新鲜度和字段后提升优先级；Tushare 等已授权源备选；不可随意用单股报价拼全市场 |
+| Yfinance 美股 | SPY、TQQQ、SPCX 日线 0.23–0.52s 成功，报价及 4 个指数成功 | 保留为当前首选候选；验证 Longbridge/Futu 或 Finnhub/AlphaVantage 能力及权限后备用 |
+| 港股、Futu、Pytdx、Baostock、Longbridge、TickPlus/TickFlow、Tushare 等 | 本次无针对相应市场/能力独立成功证据 | 使用已有 registry/Data Center 实测，不能因 SDK 安装就显示健康；不自行新增付费源 |
+| 新闻、宏观、通知 | 08:53 Agent 宏观工具调用；08:38:27 Telegram 成功；新闻覆盖率未确认 | 保留已配置渠道，核验来源时间、相关性、超时和空结果 |
+
+## 3. P0：解除永久卡死
+
+> 2026-11-28 施工记录：DSA-17 / 18 / 12 / 19 全部 COMPLETED，已移出活跃清单。
+> 验收证据见 §6「P0 验收证据」。P1 现可安全开工（DSA-04 依赖项已解除）。
+
+## 3b. P0-新：网页验收发现（2026-11-28 10:46，用户指示优先）
+
+> 2026-11-28 施工记录：DSA-22 / DSA-23 / DSA-24 全部 COMPLETED，已移出活跃清单；
+> 含真实前后端联合验收（重启演练 + 真实问股会话 + 真实刷新计时），见 §P0-新 验收记录。
+> 巡检新发现 DSA-25（回测同步阻塞）已登记 P1。
+
+## 4. P1：速度与数据源稳定性
+
+> 2026-11-28 施工记录：DSA-09、DSA-20 COMPLETED，已移出活跃清单；验收证据见 §7。
+
+- [ ] **DSA-04 | READY | 数据源健康矩阵与排序**（依赖 17、18）：逐项验证上表，A 股 300750/002594、港股、美股 SPY/TQQQ、指数各选代表样本；现有 Data Center/DataCapabilityService 显示实际 endpoint、时间、耗时、错误类型、冷却及备用来源。同一上游（东财）共享故障视图，多个 SDK 不等于独立容灾。验收：启用源均有能力级证据，持续失败自动冷却，恢复有限探测，全失败明确降级。
+- [ ] **DSA-05 | READY | 模型输出与路由预算**：已有 `LLM_REQUEST_TIMEOUT_SECONDS` 但仍发生 invalid_json 和 117s fallback。核验普通报告与 Agent 的实际模型、参数、JSON schema、输出截断和累计重试预算，优先经基准验证的模型，不擅自走付费路由。验收：无效 JSON/超时分类清楚、有限回退、缺字段不补造；显示实际模型及耗时。
+- [ ] **DSA-21 | READY | Agent Token 和重复工具**：针对 31–40 万累计 token 实测样本审查 `src/agent/runner.py:452–571`、chat_context 压缩保护与工具输出；同一 SPY 日线曾同秒重复获取。复用请求级缓存、事实摘要、输出预算，合理选择策略，普通分析优先轻量管线。验收：同样本对比步数、输入/输出/cache token、耗时、报告质量；目标累计 token 降低至少 50%，不牺牲关键事实。
+- [ ] **DSA-08 | READY | 新闻和能力缺失**：Telegram 已成功，移除旧未配置通知问题；保留新闻、宏观、海外基本面、筹码、名称覆盖评估。验收：无新闻、有新闻、过期新闻、不可用能力区分，失败不阻塞分析，权限可诊断。
+- [ ] **DSA-06 | READY | 报告币种及事实一致性**：11-28 SPCX 美股报告仍显示点位“元”，ANT 样本亦有类似写法；检查 prompt、renderer 和通知渠道，币种按真实资产数据，不按语言推断；缺失指标 N/A，非交易日、行情日期、推送时间及减仓分类明确。验收：USD/HKD/CNY/未知币种及 ETF fixture，Web/Markdown/Telegram 一致。
+
+## 5. P2：剩余生产质量任务
+
+- [ ] **DSA-01 | READY | 全量回归**：pytest 已安装，Futu 与情报 60 项已通过；尚未完成全量 CI。独立测试环境执行离线 pytest、CI gate 和受影响客户端构建，记录真实结果，保护生产环境。
+- [ ] **DSA-03 | READY | 情报出网部署边界**：旧无条件 fake-IP 豁免已改为 `NEWS_INTEL_TRUSTED_CIDRS` opt-in，情报回归通过；只剩部署边界审核，默认严格保护、受控环境、最小权限，不扩大允许范围或进行攻击复现；公开部署前审核配置及日志隐私。
+- [ ] **DSA-07 | READY | 实例启动和日志治理**：原端口 8001 占用问题当前 API 已响应，但尚未重验启动流程；普通日志约 3MB、debug 约 24MB，审查轮转/保留及敏感字段脱敏。验收：单实例启动/停止与健康诊断、日志轮转明确，不自动杀进程。
+- [ ] **DSA-10 | READY | 跨市场资产契约**：验证 A/H/US 股、ETF、指数及其他已声明支持市场的 canonical ID、交易所时间、半日市、复权、币种与数据新鲜度；CLI/API/DB/报告一致。
+- [ ] **DSA-11 | READY | 回测和决策质量**：验证时间锚点、未来数据隔离、费用、样本偏差和不可交易条件；固定手算及时间外样本，不承诺实盘收益。
+- [ ] **DSA-13 | READY | SQLite 和持仓恢复**：副本备份/恢复/迁移、锁竞争及记录关联验收；新 Futu margin sync 幂等、数量/币种/资产类型，只读验证，不修改真实账户。
+- [ ] **DSA-14 | READY | 全客户端契约**：任务进度、Data Center、历史、选股、持仓、问股、设置、告警、决策、回测；减少每 30s 重复 history 请求，SSE 重连及缓存有界；空数据与失败区分。验收 lint/Vitest/build/Playwright/desktop tests，UI 提供可复现证据。
+- [ ] **DSA-15 | READY | ETF 研究质量**：已有三套杠杆 ETF 策略模板，不重复新增；TQQQ/SOXL/SOXX 样本核验杠杆、非杠杆因子、复利及跟踪风险、新闻相关性，不把公司财报套给 ETF。
+- [ ] **DSA-16 | READY | 最终生产验收**：Mac mini 调度、Studio 本地推理优先，保护现有模型服务。代表性市场测 P50/P95、失败/部分完成率、队列等待、资源、成本与报告质量。建议初始目标普通单股和大盘 P95≤180s（区分模型慢与数据慢），Agent 有界预算；按实测调整。连续运行 24h 无永久 processing，门禁通过才宣告生产化。
+
+## 6. 滚动清理及施工纪律
+
+- DSA-02 已移出：Futu ETF 已配置化，34 项持仓测试通过（之前 33 项中 13 项失败或错误），新同步能力收敛到 DSA-13。
+- 移除缺 pytest、Telegram 未配置两项旧具体问题；剩余验收收敛到 01/08。广告清理已有 `9161a0f`、`31047c2`，不重复施工。
+- 2026-11-28 实测：`.venv/bin/python -m pytest -q tests/test_futu_portfolio_service.py tests/test_intelligence_service.py --tb=short`，60 passed in 7.94s；`scripts/check_ai_assets.py` 失败（根 AGENTS 缺失）。其他门禁未验收，不判为已修复。
+- READY → IN_PROGRESS → COMPLETED，阻塞标记 BLOCKED，记录 session、执行者、文件所有权、测试证据、授权后 commit。完成验收后从活跃清单移除，保留必要证据。允许安全上下文内连续处理任务；不擅自提交、推送、重启服务、变更生产配置或调用付费模型。
+
+### P0 验收证据（2026-11-28，session 自动施工）
+
+**DSA-17 筹码调用超时 — COMPLETED**
+
+- 改动：`data_provider/akshare_fetcher.py`（`get_chip_distribution`）改用既有 `_akshare_call_with_timeout` 包装 `ak.stock_cyq_em`，超时预算取 `self._history_call_timeout`；新增 `TimeoutError` 分支降级为 `None`，不再把异常抛进主链路。
+- 复用说明：未新建进程封装，直接复用历史/市场统计已在用的可回收子进程封装，杜绝第二套超时实现。
+- 边界保持：美股 / 港股 / ETF 仍在调用前直接返回 `None`，不发起请求、不计供应商失败。
+- 测试：`tests/test_akshare_chip_distribution_timeout.py` 3 passed（走包装器并带 timeout、超时降级、不支持市场零调用）；既有 `test_akshare_history_timeout.py` / `test_akshare_market_stats_timeout.py` / `test_akshare_index_daily.py` 23 passed。
+- 未验证项：300750 真实只读复验需外网与东财可用性，未在本轮联网执行（规则 §7 禁止虚构在线结果）。
+
+**DSA-18 大盘数据阶段 deadline — COMPLETED**
+
+- 改动：`data_provider/akshare_fetcher.py`（`get_main_indices`）把新浪指数 `ak.stock_zh_index_spot_sina` 也纳入 `_akshare_call_with_timeout`，与 `ak.stock_zh_index_daily_em` 口径一致。
+- fallback：`data_provider/base.py::get_main_indices` 既有「逐 provider 尝试 + 异常继续 + 全失败返回空列表」链未被削弱；空列表作为缺口信号交给上层标注，而不是整阶段抛错。
+- 测试：`tests/test_market_index_stage_deadline.py` 3 passed（包装器带 timeout、首源挂起时 fallback 仍出数、全失败返回 `[]`）；`test_efinance_main_indices.py` + `test_a_share_index_data_routing.py` + `test_akshare_market_stats_timeout.py` 51 passed。
+
+**DSA-12 Web/API 任务终态和资源恢复 — COMPLETED**
+
+- 根因：Web 队列走 `AnalysisService.analyze_stock` → `pipeline.process_single_stock`（单股直调），**绕过**了 `_DaemonThreadStockExecutor` 的槽位超时回收，卡死任务会永久占住 `max_workers` 容量。
+- 改动：`src/services/task_queue.py`
+  - `TaskInfo` 新增 `last_heartbeat` / `started_monotonic` / `timed_out`（内存字段），`to_dict` 派生出 `elapsed_seconds` / `stalled_seconds`，不泄漏 monotonic 基准；
+  - `_task_deadline_seconds()` 复用 `PER_STOCK_TIMEOUT_SECONDS` 作总预算，加 `_DEADLINE_GRACE_SECONDS=60` 收尾宽限；配置为 0 时不设预算（守上游语义）；
+  - `_start_deadline_watchdog()` / `_finalize_timed_out_task()`：超时把任务钉在 FAILED 并按 dedupe_key 释放槽位，幂等；
+  - `_call_with_soft_timeout()`：在工作线程内给阻塞调用套软超时，队列线程与请求立即拿回控制权；
+  - `_execute_task` 完成/失败分支增加终态保护，**晚到结果或异常不再覆盖已定终态**；进度回调同时刷新 heartbeat。
+- 前端：`apps/dsa-web/src/types/analysis.ts`、`hooks/useTaskStream.ts` 透传 `timedOut` / `elapsedSeconds` / `stalledSeconds`，UI 可区分排队 / 慢 / 超时；`npx tsc --noEmit` 通过。
+- 测试：`tests/test_task_queue_deadline_recovery.py` 7 passed（挂起任务释放槽位、软超时立即归还、晚到结果不覆盖终态、终结幂等、心跳区分慢/停滞、预算为 0 关闭、预算含宽限）；`test_task_queue_config_sync.py` + `test_analysis_api_contract.py` + `test_analysis_metadata.py` + `test_run_flow.py` 187 passed。
+- 未验证项：真实前端 Playwright 冒烟与 24h 长跑属 DSA-14 / DSA-16 验收范围。
+
+**DSA-19 治理门禁恢复 — COMPLETED**
+
+- 根因：上一轮「md 归到 doc/」把 `AGENTS.md`（治理唯一真源）与 `MODIFYINGS.md` 挪进 `doc/`，导致 `CLAUDE.md` 软链悬空、`scripts/check_ai_assets.py` 直接失败，且 `doc/AGENTS.md` 与根文件形成双真源。
+- 改动：`AGENTS.md` / `MODIFYINGS.md` 复位到仓库根（`CLAUDE.md -> AGENTS.md` 重新可解析），删除 `doc/` 内同名副本；`README.md` 代理说明链接改回 `AGENTS.md`；`.gitignore` 的 `doc/ToDo.md` 规则在 macOS 大小写不敏感文件系统上会误伤唯一的活跃入口 `doc/todo.md`，已加注释并保留精确大写模式，确保 `doc/todo.md` 可入库。
+- 验证：`python scripts/check_ai_assets.py` → `[ai-assets] OK`；`git check-ignore doc/PROJECT_REVIEW.md` 为 ignored（本地审查产物按既有规则不入库）。
+- 唯一活跃入口：`doc/todo.md`（本文件），其余 `ToDo` 引用仅为历史说明。
+
+### P1 验收证据（2026-11-28，session 自动施工）
+
+**DSA-09 累计请求预算及隔离 — COMPLETED**
+
+- 根因（三处"没有上限"的等待，逐条对应任务描述）：
+  1. `data_provider/base.py::_call_fetcher_method`（原 `base.py:809`）：只有装了 `StockCancellationToken` 才走可中断循环；Web/队列路径没有 token，直接 `with lock:` **无超时**。一个卡死的 fetcher 调用会把后续所有调用永久堵在锁上。
+  2. `data_provider/efinance_fetcher.py`：东财日线两处 `timeout=60` 硬编码，**单次调用就超过整条日线阶段预算**（60s > 45s 目标），一个挂起请求会吃掉整个单股日线窗口，fallback 根本没机会跑。
+  3. `src/services/screening/snapshot.py`：新浪 / em_datacenter 分页循环只有**每页** HTTP 超时，没有**总**预算；慢速滴灌或 429 退避下会一直翻页，外层 `call_with_timeout` 早已放弃但线程还在持续发请求。
+- 改动：
+  - `data_provider/base.py`
+    - 新增 `StageBudgetExceeded(DataFetchError)`，与既有"全源失败"语义兼容，调用方无需改动；错误文本点名阶段，便于日志区分"慢"与"坏"。
+    - 新增预算设施 `get/set_stage_budget_seconds` / `stage_deadline` / `resolve_stage_remaining` / `ensure_stage_budget`；`daily_data` 默认 45s、`realtime_quote` 默认 30s，环境变量 `DAILY_STAGE_BUDGET_SECONDS` / `REALTIME_QUOTE_STAGE_BUDGET_SECONDS`，`0/off/false` 关闭——与既有 `SCREENING_SOURCE_CALL_TIMEOUT_SEC` 的开关习惯一致，不引入第二套语义。
+    - `_call_fetcher_method` 新增 `lock_deadline` 关键字参数：无 token 时也按 50ms 切片轮询并在预算耗尽时抛 `StageBudgetExceeded`；有 token 时行为不变。**这是唯一修改点**，没有再写第二套锁。
+    - 日线主链（美股专用路由 + 通用 A 股/港股循环）、CN 指数日线链、CN 指数报价链、A 股报价链、`_try_fetcher_quote`、名称/列表/筹码/预取调用全部接入预算：链头检查剩余预算，锁等待带 `deadline + 5s` 宽限。
+    - `StageBudgetExceeded` **不计入数据源熔断**（`_record_daily_source_failure` 不调用），避免把"预算用尽"误记为供应商故障而误开熔断。
+  - `data_provider/efinance_fetcher.py`：两处 `timeout=60` 改为 `_ef_history_call_timeout()`，统一读 `EFINANCE_CALL_TIMEOUT`（默认 30s ≤ 45s 阶段预算）。
+  - `src/services/screening/snapshot.py`：新增 `_pagination_deadline()` / `_ensure_pagination_budget()`，新浪与 em_datacenter 分页每轮先校验总预算，超出抛既有 `SourceCallTimeout`（复用既有异常类型，不新增异常体系）。
+- 复用说明（规则 §8）：预算复用 `PER_STOCK_TIMEOUT_SECONDS` 之外的既有超时语义（`EFINANCE_CALL_TIMEOUT`、`SCREENING_SNAPSHOT_CALL_TIMEOUT_SEC`、`SourceCallTimeout`、`_akshare_call_with_timeout`、`StockCancellationToken`）；未新增线程/子进程封装。
+- 测试（全部真实执行，无 mock 掉被测逻辑）：
+  - `tests/test_daily_stage_budget.py` **9 passed**：默认预算 45/30；`off` 可关闭；**锁被挂起调用占用时新请求 ≤8s 内返回并抛 StageBudgetExceeded**；预算耗尽后不再尝试后续源；预算内 fallback 仍正常（空结果 → 下一源成功）；429 / 空 JSON 分类有界（<2s）；锁短暂占用仍能成功且只调用一次；日线与报价预算互相独立。
+  - `tests/test_pagination_and_call_timeout.py` **4 passed**：分页总预算能终止持续返回满页的源（实测请求数 <50，未加预算前会无限翻页）；`off` 时退化为原行为；`_fetch_sina` 真实循环受预算约束；efinance 两处调用均走共用常量、且单次 ≤45s、源码不再出现 `timeout=60`。
+  - 回归：`test_pipeline_timeout_isolation.py` / `test_akshare_history_timeout.py` / `test_market_index_stage_deadline.py` / `test_a_share_index_data_routing.py` / `test_efinance_main_indices.py` 合计 **94 passed**；`-k "screening or snapshot or data_provider or realtime_quote or get_daily"` **826 passed**；`-k "task_queue or analysis_api or analysis_metadata or run_flow"` **197 passed**。
+- 顺带修复（DSA-19 遗留，施工中发现）：`git check-ignore -v doc/todo.md` 显示 `.gitignore:107 doc/ToDo.md` 仍命中了 `doc/todo.md`——macOS 大小写不敏感使**任何** `ToDo.md` 模式都会连唯一的活跃施工入口一起忽略。改为 `ToDo.md` + `!doc/todo.md` 否定规则，验证结果：`doc/todo.md` 已可入库（`?? doc/todo.md`），根 `ToDo.md` 与 `doc/PROJECT_REVIEW.md` 仍被忽略；`scripts/check_ai_assets.py` → `[ai-assets] OK`。
+- 未验证项：真实 300750/002594 只读复验与"单股日线 ≤45s"的实测 P95 需要外网与东财/新浪可用性，本轮按规则 §7 不做在线探针，留给 DSA-01 / DSA-16 的实测口径；screening 全市场快照的实际端到端耗时同属该项。
+
+**DSA-20 大盘上下文去重 — COMPLETED**
+
+- 现状核对（规则 §8 避免重复实现）：`daily_market_context.py` 的 `get_context` 已有 `self._lock` + 跨进程 `try_acquire_market_review_lock`（`market_review_lock.py`，flock + 进程内 `_market_review_running` 双保险）+ 同日历史复用 `_load_same_day_history`。**"同市场同交易日只生成一次复盘"已由既有架构保证**，本轮不重写这套锁。
+- 真实缺口：锁竞争等待循环 `_wait_for_market_review_history_after_lock` 只有次数上限（40 次 × ≤5s ≈ 200s），**没有墙钟上限**——持锁方挂起时，独立个股分析最多被拖住 200s，违反"独立个股不被复盘卡住"。
+- 改动：`src/services/daily_market_context.py`
+  - 新增 `_MARKET_REVIEW_LOCK_WAIT_MAX_SECONDS = 45.0`，等待循环每轮先校验墙钟，超限降级返回 `None`（个股继续分析，缺大盘上下文）；
+  - 每轮 `time.sleep` 收敛到 `min(wait_interval, remaining)`，杜绝最后一次 5s 尾巴超时。
+- 施工中发现并修复的次生缺陷：`market_review_lock_path` 回退到 `./data/market_review.lock`，与**正在运行的生产实例共享同一把 flock**。测试传入无 `database_path` 的 stub config 时会去争用生产锁，导致 `test_daily_market_context` 单测从正常的 <1s 变成 128s 假失败（实测生产实例 PID 75401 于 08:41 持锁未放）。已在 `tests/conftest.py` 增加 autouse fixture，把锁路径重定向到每会话 tmp 目录，测试恢复隔离。
+- 测试（真实执行）：`tests/test_daily_market_context_dedup.py` **4 passed**（3 股并发同市场仅生成 1 次复盘、锁竞争墙钟上限降级 <5s、sleep 不越过预算、持锁方完成后等待方复用历史不再二次生成）；既有 `test_daily_market_context.py` 31 项 + `test_pipeline_daily_market_context.py` 等 13 项 **44 passed**。
+- 未验证项：真实 Studio 推理下的端到端复盘耗时属 DSA-16。
+
+**服务重载与 300750 / SOXL / 大盘复盘真实验收（2026-11-28 10:29–10:43）**
+
+- 「服务器内部错误」根因：非代码缺陷，而是**后端进程 75401 在 09:59 无优雅关闭日志地消失**（会话 shell 回收把 `&` 脱管的孤儿进程带走），8001 无监听时前端把连接失败统一渲染成内部错误。旧实例 `logs/stock_analysis_20261127.log` 末尾全是 HTTP 200，**运行期未产生任何 500**。
+- 修复与验证：以受管后台任务重启服务（进程不随会话 shell 退出）；重载实例提交 300750/SOXL/大盘复盘，**三者全部到终态、无卡死、无永久 processing**：
+  - SOXL：10:30 提交 → 10:31:45 completed（日线经 Yfinance 0.93s，筹码"美股不支持"直接返回不阻塞）；
+  - 大盘复盘（cn）：10:31:29 开始 → 10:32:41 success（长度 4878），**此前 08:41 起挂死 10+ 小时的指数阶段本次正常收敛**；
+  - 300750：10:39:58 提交 → 10:43:47 completed（东财日线 TimeoutError 后新浪备选成功；`ak.stock_cyq_em` 筹码 3s 内 RemoteDisconnected 被 `DSA-17` 捕获降级 `None`，主链路继续）。
+- DSA-12 观测字段端到端打通：验收时发现 REST 列表端点逐字段构造 `TaskInfo` **漏传** `timed_out/elapsed_seconds/stalled_seconds`（前端 `useTaskStream` 已就绪但拿不到值）。补 `api/v1/schemas/analysis.py` 三字段 + `api/v1/endpoints/analysis.py` 经 `to_dict()` 派生透传（`_task_observed_seconds` 对无 `to_dict` 的旧/桩对象 fail-open）。重载后实测 processing 任务返回 `timed_out=false, elapsed=52.9, stalled=52.8`，字段生效。
+- 契约测试：新增 `tests/test_api_error_handler.py` 6 passed（未处理异常→500 结构化 internal_error、不可 print 异常、HTTPException dict 透传、422 非有限浮点序列化为字符串不二次崩溃、DEBUG 级别 detail 控制）；`tests/test_analysis_api_contract.py` 新增 2 passed（超时字段透传 + legacy 桩 fail-open），合计 125 passed。
+- 全量离线基线（P0+P1 改动后）：`pytest tests -m "not network"` → **9341 passed / 43 failed**；43 项**全在 `test_system_config_service.py`**，`git stash` 到原始版本单跑同样 4 failed（246 passed），确认**非本轮改动引入**。单跑与全量数目差异（4 vs 43）源于该套件依赖真实 `.env`/进程环境的用例污染（如 ANSPIRE/LLM 通道配置），属上游测试隔离问题，记为 DSA-01 待办，不阻塞 P0/P1 验收。
+
+### P0-新 排查结论（2026-11-28 11:0x，session 自动施工）
+
+**DSA-24 美股问股 stock_scope_violation — 排查记录（后续已验收，见下方「P0-新 验收记录」）**
+
+- 真实复现：`/api/v1/agent/chat` 会话 `dsa24-repro-003`，消息「SOXL 走势如何，现在适合买入吗」→ Agent 自述行情/K线/技术工具「全部返回 stock_scope_violation」，仅指数与板块类无 scope 约束的工具成功。截图证据与之一致。
+- 根因链（两处独立缺口）：
+  1. `src/agent/chat_object_decision.py::_OBJECT_QUESTION` 只覆盖「怎么样|如何」紧跟主语的少数形式，**不认「走势如何」「最近怎么样」「技术面如何」**。这类明确带代码的问句被判 `maintain`（不绑定目标）→ `agent_chat_session_service.py:232` 构造 `active=None` 的 **strict 空 scope** → `execution.py:351` 任何标的 `LookupError` → `:375/:387` 违规。实测 `"SOXL 走势如何"`→maintain、`"AAPL 最近怎么样"`→maintain。
+  2. LLM 以 Yahoo 风格 `TQQQ.US` 复述代码时，parser canonical 为 `TQQQ.US`，与 scope 内 `TQQQ` 不相等（`usTQQQ`/`USTQQQ`/`tqqq` 均能正确归一到 `TQQQ`，仅 `.US` 后缀 miss）。
+- 改动：`src/agent/chat_object_decision.py` 谓词表补「走势/行情/表现/情况/技术面/基本面」× 「怎么样|如何|怎样」组合与「最近|近期」前缀；`src/agent/tools/execution.py` 新增 `_strip_us_suffix_variant()`，strict 校验 LookupError 时对 `<TICKER>.US` 做一次剥离重试（仅接受仍命中 scope 的结果）。
+- 测试：`tests/test_agent_chat_scope_recovery.py` **13 passed**，其中保护语义专项：`"今天大盘如何"/"最近有什么机会"/"它怎么样"` 仍不绑定标的；空 strict scope 拦截 `TQQQ`；`NVDA`/`600519` 不在 SOXL scope 内仍 `LookupError`；compare 场景 participants 正常。
+- 回归：`-k "chat_object or agent_executor or agent_tool_surface or agent_active_stock or stock_scope"` **388 passed / 1 failed**，失败项 `test_chat_injects_compressed_history_before_report_context_and_current_user` 已 `git stash` 对照确认**原始代码同样失败**（非本次引入，属上游测试对历史注入顺序的既有脆弱点）。
+- 待办：重启服务后跑真实 TQQQ/SOXL/SOXX/AAPL 会话验收（确认工具成功取数并出结论）。
+
+**DSA-22 智能选股重启状态恢复 — 排查记录（后续已验收）**
+
+- 真实证据链：旧实例日志 10:34:23–10:34:28 对 task `16d53c5c...` 连续 200（正常），新实例同 task 返回 `404 {"error":"screening_screen_task_not_found"}`（10:55）。
+- 根因：`AnalysisTaskQueue.__init__` 仅 `self._tasks: Dict[...]`（`src/services/task_queue.py:264`），**纯内存、无 DB 恢复**；`screening_runs` 表在 `_service().screen()` **完成后**才 `save_screening_run`（`api/v1/endpoints/screening.py:214`）。任务飞行中重启 → 内存台账蒸发、DB 无记录 → 只能 404。
+- 前端已有正确降级（非缺陷）：`isUnrecoverableScreenTaskError` 命中该 code 后 `clearPersistedScreenTask()` + 文案「选股任务不可恢复，请重新提交。」（`StockScreeningPage.tsx:145/120`），且刷新先走 `getRun(runId)` 再回退 task 轮询（`:1294`）。`static/` bundle（10:11）已含该逻辑。
+- 缺口：① 飞行中 run 无「已中断」终态可查，用户只见 404；② 重启后遗留 pending/processing 无处收敛。拟修：`screening_runs` 增加 `status`（running/completed/interrupted）+ 提交即落库 + 启动钩子把上次遗留的 running 标记为 interrupted 并在详情里给出原因。
+
+**DSA-23 热点题材评分全 100 / 覆盖不足 / 反复超时 — 排查记录（后续已验收）**
+
+- 评分全 100（已实测数据佐证，`data/screening/hotspots.json` 12 条全 `heat_score=100.0`）：`industry.py::_board_heat_score` = `50 + change_pct*6 + max(0, 12-min(rank,12))`，上限 100。当日为**半导体板块暴涨日**（change_pct 12.48–15.0），`50 + 15*6 = 140 → 截断 100`；`change_pct ≥ 8.33` 即必然饱和，**rank 项完全失去区分度**。属公式压缩过度，非取数错误。
+- 覆盖不足：详情端点实测 `光通信模块` → `stocks n=1, leader_stocks=1`。成分股抓取在 `screening_service.py:2340` 用 `ThreadPoolExecutor` + `_CONSTITUENT_WORKER_SLOTS` 限额，单源失败仅 `logger.info` 后 `continue`（`:2378`），东财/同花顺双源皆超时即退化为 1 条。
+- 反复超时：日志 `screening.stock_board_concept_cons_em 调用超过 7.99977s，已放弃等待`（预算 `DSA_SCREENING_HOTSPOT_CALL_TIMEOUT_SECONDS = 8`）。**独立实测**：直连 `ak.stock_board_concept_cons_em("光通信模块")` 真实耗时 **79.18s 后返回 HTTP 502 Bad Gateway**（push2.eastmoney.com）——上游确实不可用，8s 预算是刻意的小时延权衡，不是 bug；但降级路径缺「覆盖率/新鲜度」可见性，前端只呈现 1 条而无告警。
+- 另发现真实挂起：`GET /api/v1/screening/hotspots?refresh=true` **60s 无响应**（curl 超时），与「加载热点题材失败」直接相关，需在 DSA-23 内定位为端点级阻塞（刷新路径未受同一预算约束）。
+
+### P0-新 验收记录（2026-11-28 18:0x–18:3x，session 自动施工）
+
+**DSA-22 / DSA-23 / DSA-24 全部 COMPLETED（含真实前后端联合验收），移出活跃清单**
+
+- **DSA-24 问股 scope 误报**：服务重载（18:16 起，加载修复代码）后真实会话验收——
+  - `SOXL 走势如何，现在适合买入吗`（session dsa24-final-soxl）：success，**violations=0**，返回真实现价/趋势评分 35/100/+14.21% 当日行情，结论「不适合买入」；此前同句式全部工具被拦截。
+  - `TQQQ 最近怎么样，用 TQQQ.US 的数据看下历史`（session dsa24-final-tqqq）：success，violations=0，含 `.US` 变体仍正确取数（现价 48.85/+7.88%，评分 21/100）。
+  - A 股对照组 `600519 走势如何`（session audit-cn-600519）：success，violations=0，行情/筹码缺失标注规范——保护机制未误伤原路径。
+  - 单测 `tests/test_agent_chat_scope_recovery.py` 13 passed（含越界股票仍被拦截、空 strict scope 仍全拦截）。
+- **DSA-23 热点评分/刷新挂起/覆盖**：重载后真实 API 验收——
+  - `GET /screening/hotspots?top=12&refresh=true&include_details=true`：**HTTP 200，20.3s 有界返回**（此前实测 60s+ 无响应）；12 条评分 **11 个不同值（93.0–95.5）**，不再全 100。
+  - 详情 `光通信模块`：heat 93.6 且带区间语义。成分股上游 502 属东财当日真实故障（独立实测 79s 后 502），8s 预算+降级为正确行为，已在 payload.source_errors 可见。
+  - 单测 `tests/test_hotspot_scoring_and_budget.py` 10 passed；screening 全量回归 161 passed；温和日公式与旧值逐项相等（无历史行为漂移）。
+- **DSA-22 选股任务重启恢复**：**真实重启演练**验收——提交任务 `b33b1b2c...`（台账 running/progress=25）→ 飞行中 TaskStop 杀进程 → 重启 → 启动钩子自动标记 `interrupted`（含原因）→ 状态端点对该 task 返回 **HTTP 200 可诊断 failed 终态**（「服务在处理该任务期间被重启，任务已中断，请重新运行选股」），前端走既有 failed 分支展示；**从未提交过的 task 仍正确 404**（保护语义不变）。completed+run_id 场景从 screening_runs 恢复完整结果（单测覆盖）。
+  - 单测 `tests/test_screening_task_ledger.py` 9 passed（幂等提交、进度写回、只标记 running、坏 DB fail-open、端点三态、内存任务优先）。
+
+### 12 模块全功能巡检（2026-11-28 18:1x–18:4x，用户指示）
+
+方法：对运行中服务逐端点真实调用 + 数据库直读交叉验证 + 前端 bundle 核对。判定口径：已通过=本次真实调用返回正确；部分可用=功能正常但有已记录缺陷；未验证=本轮未执行真实调用。
+
+| # | 模块 | 判定 | 关键证据 |
+|---|---|---|---|
+| 1 | 首页-单股分析 | ✅ 已通过 | 300750/SOXL 真实任务 completed（§验收记录）；tasks/status/flow 端点 200 |
+| 1 | 首页-批量分析 | ⚠️ 部分可用 | 提交路径同单股（POST stock_codes 数组），本轮未独立跑批量 3 股；归入 DSA-16 |
+| 1 | 首页-大盘复盘 | ✅ 已通过 | market-review 72s completed，报告落盘 market_review_20261128.md（此前挂死 10h 场景已修复） |
+| 1 | 首页-历史报告 | ✅ 已通过 | /history 200（19.8KB）、/history/stocks 10 条真实记录、markdown/news/diagnostics 子端点存在 |
+| 2 | AI 问股 A股/美股/ETF | ✅ 已通过 | 600519/SOXL/TQQQ 三会话真实成功、violations=0（DSA-24 修复后）；港股会话未独立实测（工具链与美股 ETF 同路径）→未验证 |
+| 2 | 策略选择/上下文压缩 | ⚠️ 部分可用 | /agent/skills 200（3.2KB）；压缩逻辑单测覆盖，真实长会话压缩未实测 →DSA-21 范围 |
+| 3 | 智能选股 | ✅ 已通过 | DSA-23 修复+验收；13 个 screening 端点全部 200 |
+| 4 | 持仓管理 | ✅ 已通过 | /portfolio/snapshot 200（total_market_value 29620.83 CNY、FIFO 成本、1 账户）、/risk 5.7KB、futu/status 返回 2 个真实 acc_id；只读验证未动账户 |
+| 5 | AI 建议 | ✅ 已通过 | /decision-signals 72KB 真实信号（比亚迪 002594 等，关联 source_report_id=49）；latest/TQQQ 有数据 |
+| 6 | 回测 | ⚠️ 部分可用 | POST /backtest/run 真实执行 600519：写库 6 条、engine v1.1、insufficient_data 为正确语义（当日分析无可评估未来窗口）。**缺陷：同步执行 ~3 分钟，HTTP 客户端 90s 超时（巡检第一次调用即超时）**——长任务应走任务队列或异步化 → 新登记 DSA-25 |
+| 7 | 告警 | ✅ 已通过 | 真实创建 TQQQ price_change_percent 规则→test 端点评估 observed=+7.88% triggered→删除清理归零。Telegram 通道此前 08:38 实测成功（§1 现场记录），本轮未重复发送 |
+| 8 | 数据中心 | ✅ 已通过 | /data/capabilities 200：providers(datasets/priorities/warnings) 完整，efinance configured、cn.realtime 优先级链含 tencent 首位（与实测一致） |
+| 9 | 用量统计 | ✅ 已通过 | /usage/dashboard 200：1095 次调用、prompt 5.99M/completion 325K tokens 真实计数；period 枚举 today|month|all 文档化（未知值回落 month 为设计行为） |
+| 10 | 系统设置 | ✅ 已通过 | /system/config 200（config_version+mask_token 脱敏正确）；写-生效链路未实际改动生产配置（规则 9 保护），归 DSA-05/07 |
+| 11 | 后端服务 | ✅ 已通过 | 任务队列（watchdog/heartbeat/台账）、取消与并发（P0 回归 197 passed）、DB（新表自动建、49 条历史）、定时任务（RuntimeScheduler 启动日志正常） |
+| 12 | 前端界面 | ⚠️ 部分可用 | bundle 新于源码（10:11 构建，含 taskMissing/重启文案）；`/` 200、静态资源 200。全量 Playwright 按钮级巡检未跑 → DSA-14 范围 |
+
+新登记问题（合并入 P1，不重复已有任务）：
+
+- [ ] **DSA-25 | READY | 回测运行同步阻塞**：`POST /api/v1/backtest/run` 全量/单标的回测同步执行（实测 600519 单标的 ~150s），HTTP 连接超时（90s）导致前端「回测失败」假象。修复：复用 `submit_background_task` 台账模式（同 DSA-22）异步化 + 进度/终态可查；保留 force/窗口参数语义。验收：前端点击回测不再依赖长连接、可查状态、结果与同步路径一致。
+
+### 最终全功能回归（2026-11-28 19:5x–20:0x，独占运行）
+
+- 本轮（全部修复后）：`pytest tests -m "not network"` → **9404 passed / 37 failed / 5 skipped**（7m16s）。
+- 基线对照（`git worktree` 检出原始 `28d13dd`，同环境同命令）：**9334 passed / 37 failed**。
+- **失败集合逐项 diff：完全一致（新增 0 / 消除 0 / 收集错误 0）**——34 个失败用例（另 3 项为 subtest 计数）全部为基线既有环境问题，集中在 `test_system_config_service.py`(27)/`test_system_config_api.py`(2)/`test_doctor_cli.py`/`test_fetcher_source_optimization.py`/`test_market_analyzer_generate_text.py`/`test_market_review_structured_fields.py`/`test_runtime_scheduler_service.py`，根因是真实 `.env` 通道配置被测试用例假设污染（上游测试隔离缺陷，已挂 DSA-01）。
+- 本轮相对基线 **+70 passed**（新增测试：stage budget 9、pagination 4、market ctx dedup 4、api error handler 6、scope recovery 13、ledger 9、契约 2、其余 P0 套件）。
+- 施工期间自查发现并已修复的唯一自引入回归：`tests/conftest.py` 锁隔离 fixture 曾无条件覆盖 `market_review_lock_path`，破坏 `test_relative_database_path_lock_follows_cwd` 的 cwd 语义断言；已改为仅重定向「会落到本 checkout data/ 目录的桩配置锁」，该用例及 246 项邻接测试恢复通过，最终全量确认零新增失败。
+- 中途一次全量出现的 `test_multi_agent scope` 收集/失败为**并行 git stash 竞态**（stash 期间源码临时还原导致新测试 import 失败），独占重跑后确认与代码无关。教训已落实：全量回归期间禁止并行改动工作树。
