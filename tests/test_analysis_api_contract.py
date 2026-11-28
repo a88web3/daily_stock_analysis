@@ -4222,6 +4222,96 @@ class AnalysisApiContractTestCase(unittest.TestCase):
 
         self.assertIsNone(response.tasks[0].asset_type)
 
+    def test_task_list_exposes_timeout_observability_fields(self) -> None:
+        """DSA-12: REST task list must pass through timed_out/elapsed/stalled."""
+        if get_task_list is None:
+            self.skipTest("analysis endpoint helpers unavailable in this environment")
+
+        task = SimpleNamespace(
+            task_id="task-list-timeout",
+            trace_id="trace-list-timeout",
+            stock_code="300750",
+            stock_name="宁德时代",
+            status=TaskStatus.FAILED,
+            progress=18,
+            message="timed out",
+            report_type="detailed",
+            created_at=datetime(2026, 4, 10, 12, 0, 0),
+            started_at=datetime(2026, 4, 10, 12, 0, 1),
+            completed_at=datetime(2026, 4, 10, 12, 6, 1),
+            error="timed out",
+            original_query=None,
+            selection_source=None,
+            analysis_phase="auto",
+            skills=None,
+            region=None,
+            timed_out=True,
+            to_dict=lambda: {
+                "timed_out": True,
+                "elapsed_seconds": 300.0,
+                "stalled_seconds": 262.0,
+            },
+        )
+        queue = MagicMock()
+        queue.list_all_tasks.return_value = [task]
+        queue.get_task_stats.return_value = {
+            "total": 1,
+            "pending": 0,
+            "processing": 0,
+            "completed": 0,
+            "failed": 1,
+        }
+
+        with patch("api.v1.endpoints.analysis.get_task_queue", return_value=queue):
+            response = get_task_list(status=None, limit=20)
+
+        info = response.tasks[0]
+        self.assertTrue(info.timed_out)
+        self.assertEqual(info.elapsed_seconds, 300.0)
+        self.assertEqual(info.stalled_seconds, 262.0)
+
+    def test_task_list_timeout_fields_fail_open_for_legacy_tasks(self) -> None:
+        """Stub/legacy tasks without to_dict still serialize with safe defaults."""
+        if get_task_list is None:
+            self.skipTest("analysis endpoint helpers unavailable in this environment")
+
+        task = SimpleNamespace(
+            task_id="task-list-legacy-timeout",
+            trace_id="trace-list-legacy-timeout",
+            stock_code="600519",
+            stock_name="贵州茅台",
+            status=TaskStatus.PROCESSING,
+            progress=50,
+            message="running",
+            report_type="detailed",
+            created_at=datetime(2026, 4, 10, 12, 0, 0),
+            started_at=datetime(2026, 4, 10, 12, 0, 1),
+            completed_at=None,
+            error=None,
+            original_query=None,
+            selection_source=None,
+            analysis_phase="auto",
+            skills=None,
+            region=None,
+        )
+        queue = MagicMock()
+        queue.list_all_tasks.return_value = [task]
+        queue.get_task_stats.return_value = {
+            "total": 1,
+            "pending": 0,
+            "processing": 1,
+            "completed": 0,
+            "failed": 0,
+        }
+
+        with patch("api.v1.endpoints.analysis.get_task_queue", return_value=queue):
+            response = get_task_list(status=None, limit=20)
+
+        info = response.tasks[0]
+        self.assertFalse(info.timed_out)
+        self.assertIsNone(info.elapsed_seconds)
+        self.assertIsNone(info.stalled_seconds)
+
     def test_task_info_to_dict_exposes_parser_asset_type(self) -> None:
         from src.services.stock_list_parser import parse_analysis_target
 

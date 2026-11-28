@@ -122,6 +122,19 @@ def _get_task_trace_id(task: Any) -> Optional[str]:
     return None
 
 
+def _task_observed_seconds(task: Any, field_name: str) -> Optional[float]:
+    """DSA-12: read to_dict()-derived elapsed/stalled seconds defensively.
+
+    Test doubles / legacy task objects may not implement ``to_dict``; the
+    observability fields are optional and must never break the task list.
+    """
+    try:
+        value = (task.to_dict() or {}).get(field_name)
+    except Exception:
+        return None
+    return float(value) if isinstance(value, (int, float)) else None
+
+
 def _task_asset_type(task: Any) -> Optional[str]:
     """Return the task's optional asset type only when it is a real literal.
 
@@ -786,6 +799,10 @@ def get_task_list(
             skills=getattr(t, "skills", None),
             region=t.region,
             asset_type=_task_asset_type(t),
+            # DSA-12: to_dict() 派生超时/停滞可观测字段（含 processing 心跳）
+            timed_out=bool(getattr(t, "timed_out", False)),
+            elapsed_seconds=_task_observed_seconds(t, "elapsed_seconds"),
+            stalled_seconds=_task_observed_seconds(t, "stalled_seconds"),
         )
         for t in all_tasks
     ]

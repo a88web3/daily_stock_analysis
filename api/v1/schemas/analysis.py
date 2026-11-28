@@ -415,6 +415,14 @@ class TaskInfo(BaseModel):
         None,
         description="parser 来源的可选资产类型（stock/index）；由已提交的 analysis_target 透传，旧客户端可缺省",
     )
+    # DSA-12: 超时/停滞可观测字段（由 TaskInfo.to_dict 派生，monotonic 基准不外泄）
+    timed_out: bool = Field(False, description="任务是否因超出总预算被队列终结")
+    elapsed_seconds: Optional[float] = Field(
+        None, description="任务已运行秒数（存在 started_at 时）"
+    )
+    stalled_seconds: Optional[float] = Field(
+        None, description="processing 状态下距上次进度心跳的秒数"
+    )
     
     model_config = ConfigDict(json_schema_extra={
         "example": {
