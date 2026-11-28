@@ -61,6 +61,12 @@ DSA_SCREENING_HOTSPOT_EVENT_SUMMARY_MAX_CHARS = 90
 DSA_SCREENING_WHY_NOW_MAX_AGE_DAYS = 30
 DSA_SCREENING_HOTSPOT_PREFETCH_DETAIL_COUNT = 8
 DSA_SCREENING_HOTSPOT_CALL_TIMEOUT_SECONDS = 8
+# DSA-23: one hotspot *refresh* fans out to concept names, industry names, the
+# thin-row fallback, metric enrichment and up to N detail prefetches. With only
+# per-call 8s budgets these stacked into a >60s unbounded HTTP request (observed:
+# GET /screening/hotspots?refresh=true never returned). This is the shared
+# wall-clock deadline for the whole refresh; nested calls reuse it.
+DSA_SCREENING_HOTSPOT_REFRESH_BUDGET_SECONDS = 20
 DSA_SCREENING_HOTSPOT_SEARCH_TIMEOUT_SECONDS = 12
 DSA_SCREENING_HOTSPOT_UNAVAILABLE_CODE = "eastmoney_hotspot_unavailable"
 DSA_SCREENING_HOTSPOT_UNAVAILABLE_MESSAGE = "热点源连接中断，暂无可用缓存。"
@@ -850,6 +856,42 @@ def _is_known_eastmoney_hotspot_connectivity_error(exc: BaseException) -> bool:
     return False
 
 
+def _hotspot_refresh_budget_seconds() -> float:
+    """Overall wall-clock budget for one hotspot refresh request (DSA-23)."""
+    raw = os.getenv("SCREENING_HOTSPOT_REFRESH_BUDGET_SEC")
+    if raw is not None:
+        cleaned = raw.strip().lower()
+        if cleaned in {"", "0", "false", "off", "none", "disabled"}:
+            return 0.0
+        try:
+            return max(0.0, float(cleaned))
+        except ValueError:
+            logger.warning("invalid SCREENING_HOTSPOT_REFRESH_BUDGET_SEC=%r", raw)
+    return float(DSA_SCREENING_HOTSPOT_REFRESH_BUDGET_SECONDS)
+
+
+@contextmanager
+def hotspot_shared_budget(timeout_seconds: Optional[float]):
+    """Share one deadline across every provider call inside a hotspot refresh.
+
+    The provider's own per-call budgets become reentrant under this context
+    (they reuse the existing ``_DSA_HOTSPOT_CALL_DEADLINE`` value), so a chain
+    of concept/industry/fallback/enrichment calls can no longer stack into an
+    unbounded request. ``<=0`` disables the outer cap (legacy per-call budgets).
+    """
+    if not timeout_seconds or timeout_seconds <= 0:
+        yield
+        return
+    if _DSA_HOTSPOT_CALL_DEADLINE.get() is not None:
+        yield
+        return
+    token = _DSA_HOTSPOT_CALL_DEADLINE.set(time.monotonic() + float(timeout_seconds))
+    try:
+        yield
+    finally:
+        _DSA_HOTSPOT_CALL_DEADLINE.reset(token)
+
+
 def _should_return_eastmoney_hotspot_unavailable(provider_arg: Any, exc: BaseException) -> bool:
     return isinstance(provider_arg, DsaEastMoneyHotspotProvider) and _is_known_eastmoney_hotspot_connectivity_error(exc)
 
@@ -987,104 +1029,109 @@ class ScreeningService:
                 message="No cached Screening hotspot snapshot. Click refresh to fetch live hotspots.",
             )
 
-        try:
-            # Hotspot providers receive their runtime inputs explicitly. Do not
-            # hold the process-wide Screening environment lock during network
-            # I/O, otherwise a hotspot refresh that starts first can delay a
-            # concurrent stock-screening request for the full source timeout.
-            raw = screening_hotspot.discover_hotspots(
-                provider=provider_arg,
-                top=cache_top_count,
-                history_path=_screening_hotspot_history_path(),
-                fallback_cache_path=_screening_hotspot_cache_path(),
-            )
-        except HTTPException:
-            raise
-        except Exception as exc:
-            cached = _load_screening_hotspot_cache(provider=provider_name, top=top_count)
-            if cached is not None:
-                errors = list(cached.get("source_errors") or [])
-                errors.append(f"live refresh failed: {exc}")
-                cached["source_errors"] = errors
-                cached["fallback_used"] = True
-                cached["cache_used"] = True
-                return _attach_cached_hotspot_details(cached, provider=provider_name, top=top_count) if include_details else cached
-            if not _should_return_eastmoney_hotspot_unavailable(provider_arg, exc):
-                diagnostics = _log_unexpected_screening_exception("hotspot_refresh", exc)
-                raise HTTPException(
-                    status_code=424,
-                    detail={
-                        "error": "screening_hotspot_refresh_failed",
-                        "message": f"Screening hotspot refresh failed: {exc}",
-                        "diagnostics": diagnostics,
-                    },
-                ) from exc
-            logger.warning("Screening hotspot live refresh failed without cache: %s", exc)
-            return _empty_screening_hotspot_payload(
-                provider=provider_name,
-                provider_used=type(provider_arg).__name__,
-                source_errors=[DSA_SCREENING_HOTSPOT_UNAVAILABLE_CODE],
-                message=DSA_SCREENING_HOTSPOT_UNAVAILABLE_MESSAGE,
-            )
-
-        items = _remove_non_finite_json_values(_to_plain(raw))
-        if not isinstance(items, list):
-            items = []
-        cache_rows = items[:cache_top_count]
-        source_errors = _list_text_values(getattr(raw, "source_errors", []))
-        direct_hotspot_fallback_used = False
-        if isinstance(provider_arg, DsaEastMoneyHotspotProvider) and _hotspot_rows_are_thin(cache_rows, top=cache_top_count):
+        # DSA-23: one shared wall-clock deadline for the entire refresh.
+        # Without it, each nested provider call received a fresh per-call
+        # budget and the request could stack past 60s (observed hang).
+        refresh_budget = _hotspot_refresh_budget_seconds()
+        with hotspot_shared_budget(refresh_budget):
             try:
-                direct_hotspots = provider_arg.hotspot_rows(top=cache_top_count)
+                # Hotspot providers receive their runtime inputs explicitly. Do not
+                # hold the process-wide Screening environment lock during network
+                # I/O, otherwise a hotspot refresh that starts first can delay a
+                # concurrent stock-screening request for the full source timeout.
+                raw = screening_hotspot.discover_hotspots(
+                    provider=provider_arg,
+                    top=cache_top_count,
+                    history_path=_screening_hotspot_history_path(),
+                    fallback_cache_path=_screening_hotspot_cache_path(),
+                )
+            except HTTPException:
+                raise
             except Exception as exc:
-                logger.warning("Screening DSA direct hotspot fallback failed: %s", exc)
-                direct_hotspots = []
-                source_errors.append(f"dsa_direct_hotspots_failed: {exc}")
-            if len(direct_hotspots) > len(cache_rows):
-                cache_rows = direct_hotspots
-                direct_hotspot_fallback_used = True
-                source_errors.append("Screening hotspot rows were thin; used DSA EastMoney board-change rows.")
-        if isinstance(provider_arg, DsaEastMoneyHotspotProvider) and cache_rows:
-            cache_rows = _enrich_hotspot_rows_from_provider(cache_rows, provider_arg, top=cache_top_count)
-        selected = cache_rows[:top_count]
-        if not selected and source_errors:
-            cached = _load_screening_hotspot_cache(provider=provider_name, top=top_count)
-            if cached is not None:
-                errors = list(cached.get("source_errors") or [])
-                errors.extend(source_errors)
-                cached["source_errors"] = errors
-                cached["fallback_used"] = True
-                cached["cache_used"] = True
-                return _attach_cached_hotspot_details(cached, provider=provider_name, top=top_count) if include_details else cached
-            if _has_degraded_eastmoney_hotspot_failure(provider_arg, source_errors):
+                cached = _load_screening_hotspot_cache(provider=provider_name, top=top_count)
+                if cached is not None:
+                    errors = list(cached.get("source_errors") or [])
+                    errors.append(f"live refresh failed: {exc}")
+                    cached["source_errors"] = errors
+                    cached["fallback_used"] = True
+                    cached["cache_used"] = True
+                    return _attach_cached_hotspot_details(cached, provider=provider_name, top=top_count) if include_details else cached
+                if not _should_return_eastmoney_hotspot_unavailable(provider_arg, exc):
+                    diagnostics = _log_unexpected_screening_exception("hotspot_refresh", exc)
+                    raise HTTPException(
+                        status_code=424,
+                        detail={
+                            "error": "screening_hotspot_refresh_failed",
+                            "message": f"Screening hotspot refresh failed: {exc}",
+                            "diagnostics": diagnostics,
+                        },
+                    ) from exc
+                logger.warning("Screening hotspot live refresh failed without cache: %s", exc)
                 return _empty_screening_hotspot_payload(
                     provider=provider_name,
-                    provider_used=str(getattr(raw, "provider_used", "") or type(provider_arg).__name__),
+                    provider_used=type(provider_arg).__name__,
                     source_errors=[DSA_SCREENING_HOTSPOT_UNAVAILABLE_CODE],
                     message=DSA_SCREENING_HOTSPOT_UNAVAILABLE_MESSAGE,
                 )
 
-        payload = {
-            "enabled": True,
-            "provider": provider_name,
-            "provider_used": "dsa_eastmoney_board_change" if direct_hotspot_fallback_used else str(getattr(raw, "provider_used", "")),
-            "fallback_used": direct_hotspot_fallback_used or bool(getattr(raw, "fallback_used", False)),
-            "cache_used": False,
-            "cached_at": None,
-            "source_errors": source_errors,
-            "stale": bool(getattr(raw, "stale", False)),
-            "stale_age_hours": getattr(raw, "stale_age_hours", None),
-            "hotspots": selected,
-            "hotspot_count": len(selected),
-        }
-        if selected and include_details:
-            payload = self._prefetch_hotspot_details(payload, provider=provider_name, refresh=False)
-        if selected:
-            cache_payload = dict(payload)
-            cache_payload["hotspots"] = cache_rows
-            cache_payload["hotspot_count"] = len(cache_rows)
-            _write_screening_hotspot_cache(cache_payload)
-        return payload
+            items = _remove_non_finite_json_values(_to_plain(raw))
+            if not isinstance(items, list):
+                items = []
+            cache_rows = items[:cache_top_count]
+            source_errors = _list_text_values(getattr(raw, "source_errors", []))
+            direct_hotspot_fallback_used = False
+            if isinstance(provider_arg, DsaEastMoneyHotspotProvider) and _hotspot_rows_are_thin(cache_rows, top=cache_top_count):
+                try:
+                    direct_hotspots = provider_arg.hotspot_rows(top=cache_top_count)
+                except Exception as exc:
+                    logger.warning("Screening DSA direct hotspot fallback failed: %s", exc)
+                    direct_hotspots = []
+                    source_errors.append(f"dsa_direct_hotspots_failed: {exc}")
+                if len(direct_hotspots) > len(cache_rows):
+                    cache_rows = direct_hotspots
+                    direct_hotspot_fallback_used = True
+                    source_errors.append("Screening hotspot rows were thin; used DSA EastMoney board-change rows.")
+            if isinstance(provider_arg, DsaEastMoneyHotspotProvider) and cache_rows:
+                cache_rows = _enrich_hotspot_rows_from_provider(cache_rows, provider_arg, top=cache_top_count)
+            selected = cache_rows[:top_count]
+            if not selected and source_errors:
+                cached = _load_screening_hotspot_cache(provider=provider_name, top=top_count)
+                if cached is not None:
+                    errors = list(cached.get("source_errors") or [])
+                    errors.extend(source_errors)
+                    cached["source_errors"] = errors
+                    cached["fallback_used"] = True
+                    cached["cache_used"] = True
+                    return _attach_cached_hotspot_details(cached, provider=provider_name, top=top_count) if include_details else cached
+                if _has_degraded_eastmoney_hotspot_failure(provider_arg, source_errors):
+                    return _empty_screening_hotspot_payload(
+                        provider=provider_name,
+                        provider_used=str(getattr(raw, "provider_used", "") or type(provider_arg).__name__),
+                        source_errors=[DSA_SCREENING_HOTSPOT_UNAVAILABLE_CODE],
+                        message=DSA_SCREENING_HOTSPOT_UNAVAILABLE_MESSAGE,
+                    )
+
+            payload = {
+                "enabled": True,
+                "provider": provider_name,
+                "provider_used": "dsa_eastmoney_board_change" if direct_hotspot_fallback_used else str(getattr(raw, "provider_used", "")),
+                "fallback_used": direct_hotspot_fallback_used or bool(getattr(raw, "fallback_used", False)),
+                "cache_used": False,
+                "cached_at": None,
+                "source_errors": source_errors,
+                "stale": bool(getattr(raw, "stale", False)),
+                "stale_age_hours": getattr(raw, "stale_age_hours", None),
+                "hotspots": selected,
+                "hotspot_count": len(selected),
+            }
+            if selected and include_details:
+                payload = self._prefetch_hotspot_details(payload, provider=provider_name, refresh=False)
+            if selected:
+                cache_payload = dict(payload)
+                cache_payload["hotspots"] = cache_rows
+                cache_payload["hotspot_count"] = len(cache_rows)
+                _write_screening_hotspot_cache(cache_payload)
+            return payload
 
     def _prefetch_hotspot_details(self, payload: Dict[str, Any], *, provider: str, refresh: bool) -> Dict[str, Any]:
         rows = payload.get("hotspots")
@@ -2138,21 +2185,33 @@ class DsaEastMoneyHotspotProvider:
         self._min_request_interval = 0.25
 
     @contextmanager
-    def _source_call_budget(self) -> Iterator[None]:
+    def _source_call_budget(self, *, timeout_seconds: Optional[float] = None) -> Iterator[None]:
         """Apply one configured budget to a board, constituent, or detail call.
 
         The provider uses killable subprocesses for AkShare and socket
         timeouts for direct HTTP, so it must not be wrapped in the generic
         daemon-thread timeout. Nested public calls reuse the same deadline to
         prevent fallback steps from each receiving a fresh full budget.
+
+        ``timeout_seconds`` overrides the per-call default for callers that
+        fan out to several provider methods in one logical request (DSA-23:
+        a hotspot *refresh* touches concept names, industry names, the thin-row
+        fallback and metric enrichment; with independent per-call budgets these
+        stacked into a >60s unbounded request). Passing an explicit overall
+        budget here makes every nested call share one wall-clock deadline.
         """
         if _DSA_HOTSPOT_CALL_DEADLINE.get() is not None:
             yield
             return
-        timeout = parse_source_timeout_seconds(
-            "SCREENING_HOTSPOT_CALL_TIMEOUT_SEC",
-            default=DSA_SCREENING_HOTSPOT_CALL_TIMEOUT_SECONDS,
-        )
+        if timeout_seconds is not None:
+            timeout = float(timeout_seconds)
+            if timeout <= 0:
+                timeout = None
+        else:
+            timeout = parse_source_timeout_seconds(
+                "SCREENING_HOTSPOT_CALL_TIMEOUT_SEC",
+                default=DSA_SCREENING_HOTSPOT_CALL_TIMEOUT_SECONDS,
+            )
         if timeout is None:
             yield
             return

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from datetime import datetime
@@ -813,13 +814,31 @@ def _board_heat_state(
     return "flat"
 
 
+# DSA-23: soft ceiling for board heat. A linear ``change_pct * 6`` term clamps at
+# 100 for any board up >= ~6.3%, so on a sector-surge day (all boards +12~15%)
+# every theme saturates to exactly 100 and the panel loses all ordering signal.
+# The raw score is passed through unchanged up to _HEAT_SOFT_CEILING and then
+# compressed asymptotically toward 100: strictly increasing (rankings preserved),
+# but never reaching 100 unless the underlying inputs are truly unbounded.
+_HEAT_SOFT_CEILING = 80.0
+_HEAT_COMPRESSION_SCALE = 40.0
+
+
+def _compress_board_heat(raw: float) -> float:
+    if raw <= _HEAT_SOFT_CEILING:
+        return raw
+    return _HEAT_SOFT_CEILING + (100.0 - _HEAT_SOFT_CEILING) * (
+        1.0 - math.exp(-(raw - _HEAT_SOFT_CEILING) / _HEAT_COMPRESSION_SCALE)
+    )
+
+
 def _board_heat_score(*, change_pct: float | None, rank: float | None) -> float:
     score = 50.0
     if change_pct is not None:
         score += change_pct * 6.0
     if rank is not None and rank > 0:
         score += max(0.0, 12.0 - min(rank, 12.0))
-    return round(max(0.0, min(score, 100.0)), 4)
+    return round(max(0.0, min(_compress_board_heat(score), 100.0)), 4)
 
 
 def _board_heat_summary(board: str, *, change_pct: float | None, rank: float | None) -> str:
