@@ -221,6 +221,17 @@ def _ef_call_with_timeout(func, *args, timeout=None, **kwargs):
         executor.shutdown(wait=False)
 
 
+def _ef_history_call_timeout() -> int:
+    """Per-call timeout (seconds) for the Eastmoney K-line request.
+
+    Previously hard-coded to 60s, which exceeded the whole daily stage budget:
+    one hung Eastmoney call could consume the entire per-stock daily window and
+    leave no room for the Sina/AkShare fallbacks. Reuse ``EFINANCE_CALL_TIMEOUT``
+    so one knob bounds every efinance call.
+    """
+    return _EF_CALL_TIMEOUT
+
+
 def _classify_eastmoney_error(exc: Exception) -> Tuple[str, str]:
     """
     Classify Eastmoney request failures into stable log categories.
@@ -461,7 +472,7 @@ class EfinanceFetcher(BaseFetcher):
                 end=end_date_fmt,
                 klt=101,  # 日线
                 fqt=1,    # 前复权
-                timeout=60,
+                timeout=_ef_history_call_timeout(),
             )
             
             api_elapsed = time.time() - api_start
@@ -563,7 +574,7 @@ class EfinanceFetcher(BaseFetcher):
                 fqt=1,    # forward-adjusted
                 quote_id_mode=True,
                 use_id_cache=False,
-                timeout=60,
+                timeout=_ef_history_call_timeout(),
             )
 
             api_elapsed = time.time() - api_start

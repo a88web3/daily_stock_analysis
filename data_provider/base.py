@@ -15,8 +15,10 @@
 """
 
 import logging
+import os
 import random
 import time
+from concurrent.futures import CancelledError
 from threading import BoundedSemaphore, Event, RLock, Thread
 from abc import ABC, abstractmethod
 from contextvars import ContextVar, copy_context
@@ -55,6 +57,8 @@ _REALTIME_QUOTE_UNSET = object()
 
 # === 标准化列名定义 ===
 STANDARD_COLUMNS = ['date', 'open', 'high', 'low', 'close', 'volume', 'amount', 'pct_chg']
+
+
 
 
 def unwrap_exception(exc: Exception) -> Exception:
@@ -349,6 +353,15 @@ class DataFetchError(Exception):
     pass
 
 
+class StageBudgetExceeded(DataFetchError):
+    """Raised when a daily/quote fallback program runs out of its request budget.
+
+    Subclasses ``DataFetchError`` so callers that already handle "all sources
+    failed" keep working unchanged; the message names the stage so logs and run
+    diagnostics can separate "slow" from "broken".
+    """
+
+
 class RateLimitError(DataFetchError):
     """API 速率限制异常"""
     pass
@@ -357,6 +370,90 @@ class RateLimitError(DataFetchError):
 class DataSourceUnavailableError(DataFetchError):
     """数据源不可用异常"""
     pass
+
+
+def _read_stage_budget_env(var_name: str, default: float) -> float:
+    """Read a positive budget in seconds from the environment.
+
+    ``0`` / ``off`` / negative values disable the guard, matching the existing
+    ``SCREENING_SOURCE_CALL_TIMEOUT_SEC`` convention so operators only need one
+    mental model for every timeout switch in this project.
+    """
+    raw = os.getenv(var_name)
+    if raw is None:
+        return float(default)
+    cleaned = raw.strip().lower()
+    if cleaned in {"", "0", "false", "off", "none", "disabled"}:
+        return 0.0
+    try:
+        value = float(cleaned)
+    except ValueError:
+        logger.warning("invalid %s=%r, using default %.1fs", var_name, raw, default)
+        return float(default)
+    return value if value > 0 else 0.0
+
+
+# 单阶段（一次 get_daily_data / get_realtime_quote 调用）的总预算。
+# 这是整条 fallback 链的累计预算，而不是"单源超时"：N 个源不会各自花满单源超时。
+_STAGE_BUDGET_DEFAULTS = {"daily_data": 45.0, "realtime_quote": 30.0}
+_STAGE_BUDGET_ENV = {
+    "daily_data": "DAILY_STAGE_BUDGET_SECONDS",
+    "realtime_quote": "REALTIME_QUOTE_STAGE_BUDGET_SECONDS",
+}
+# 预算用尽后仍给"正在跑的最后一个源"一点收尾余地，避免把已成功的请求掐掉。
+_STAGE_BUDGET_GRACE_SECONDS = 5.0
+_STAGE_BUDGET: Dict[str, float] = {
+    stage: _read_stage_budget_env(_STAGE_BUDGET_ENV[stage], default)
+    for stage, default in _STAGE_BUDGET_DEFAULTS.items()
+}
+
+
+def get_stage_budget_seconds(stage: str) -> float:
+    """Return the configured cumulative budget for *stage* (0.0 = disabled)."""
+    return _STAGE_BUDGET.get(stage, 0.0)
+
+
+def set_stage_budget_seconds(stage: str, seconds: Optional[float]) -> None:
+    """Override a stage budget (tests/admin diagnostics); ``None`` restores default."""
+    if seconds is None:
+        _STAGE_BUDGET[stage] = _read_stage_budget_env(
+            _STAGE_BUDGET_ENV[stage], _STAGE_BUDGET_DEFAULTS[stage]
+        )
+    else:
+        _STAGE_BUDGET[stage] = max(0.0, float(seconds))
+
+
+def stage_deadline(stage: str) -> Optional[float]:
+    """Monotonic deadline for a stage, or ``None`` when the guard is disabled."""
+    budget = get_stage_budget_seconds(stage)
+    return time.monotonic() + budget if budget > 0 else None
+
+
+def resolve_stage_remaining(stage: str, deadline: Optional[float]) -> Optional[float]:
+    """Seconds left in *stage*; ``None`` when no deadline is armed."""
+    if deadline is None:
+        return None
+    return deadline - time.monotonic()
+
+
+def ensure_stage_budget(stage: str, deadline: Optional[float]) -> float:
+    """Raise :class:`StageBudgetExceeded` once *stage* has no budget left.
+
+    Returns the remaining seconds (possibly negative) so callers can size the
+    next attempt. Raises ``StageBudgetExceeded`` exactly when remaining <= 0.
+    """
+    remaining = resolve_stage_remaining(stage, deadline)
+    if remaining is not None and remaining <= 0:
+        raise StageBudgetExceeded(stage_budget_failure_message(stage))
+    return remaining if remaining is not None else float("inf")
+
+
+def stage_budget_failure_message(stage: str) -> str:
+    """Error text used when a fallback chain stops for budget reasons."""
+    return (
+        f"{stage} 数据源链超时：累计预算 "
+        f"{get_stage_budget_seconds(stage):.0f}s 已用尽，剩余数据源未再尝试"
+    )
 
 
 class BaseFetcher(ABC):
@@ -806,16 +903,44 @@ class DataFetcherManager:
                 self._fetcher_call_locks[fetcher_id] = lock
             return lock
 
-    def _call_fetcher_method(self, fetcher: BaseFetcher, method_name: str, *args, **kwargs):
-        """Serialize shared fetcher state access through manager-owned per-instance locks."""
+    def _call_fetcher_method(
+        self,
+        fetcher: BaseFetcher,
+        method_name: str,
+        *args,
+        lock_deadline: Optional[float] = None,
+        **kwargs,
+    ):
+        """Serialize shared fetcher state access through manager-owned per-instance locks.
+
+        ``lock_deadline`` is a ``time.monotonic()`` deadline for *waiting on the
+        lock*. It bounds the one wait that previously had no limit at all: when no
+        ``StockCancellationToken`` is active (the Web/queue path), a fetcher lock
+        held by a hung call would block every later caller indefinitely.
+        """
         method = getattr(fetcher, method_name)
         lock = self._get_fetcher_call_lock(fetcher)
-        if get_current_stock_cancellation() is None:
+        cancellation = get_current_stock_cancellation()
+        if cancellation is None and lock_deadline is None:
             with lock:
                 return method(*args, **kwargs)
 
         raise_if_stock_cancelled()
-        while not lock.acquire(timeout=0.05):
+        while True:
+            remaining = None if lock_deadline is None else lock_deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                logger.warning(
+                    "[fetcher lock] %s.%s lock wait exceeded its budget, giving up",
+                    fetcher.name,
+                    method_name,
+                )
+                raise StageBudgetExceeded(
+                    f"[{fetcher.name}] {method_name} lock wait exceeded request budget"
+                )
+            # Short slices keep cancellation and the budget responsive without a busy loop.
+            slice_seconds = 0.05 if remaining is None else min(0.05, remaining)
+            if lock.acquire(timeout=slice_seconds):
+                break
             raise_if_stock_cancelled()
         try:
             raise_if_stock_cancelled()
@@ -1034,11 +1159,24 @@ class DataFetcherManager:
         }
         errors: List[str] = []
         request_start = time.time()
+        deadline = stage_deadline("daily_data")
 
         for index, source_name in enumerate(source_order):
             fallback_to = source_order[index + 1] if index + 1 < len(source_order) else None
             fetcher = fetchers_by_name.get(source_name)
             provider_symbol = self._cn_index_provider_symbol(target, source_name)
+
+            remaining = resolve_stage_remaining("daily_data", deadline)
+            if remaining is not None and remaining <= 0:
+                logger.warning(
+                    "[index source budget exhausted %d/%d] %s: %s",
+                    index + 1,
+                    len(source_order),
+                    target.canonical_id,
+                    stage_budget_failure_message("daily_data"),
+                )
+                errors.append(f"[budget] {stage_budget_failure_message('daily_data')}")
+                break
 
             if not provider_symbol:
                 reason = (
@@ -1140,6 +1278,9 @@ class DataFetcherManager:
                     start_date=start_date,
                     end_date=end_date,
                     days=days,
+                    lock_deadline=(
+                        None if deadline is None else deadline + _STAGE_BUDGET_GRACE_SECONDS
+                    ),
                 )
                 duration_ms = int((time.time() - attempt_start) * 1000)
                 if df is not None and not df.empty:
@@ -1186,6 +1327,19 @@ class DataFetcherManager:
                     reason,
                 )
                 errors.append(f"[{source_name}] {reason}")
+            except StageBudgetExceeded as exc:
+                # Lock-wait budget exhausted: not a provider outage, so it is
+                # excluded from the circuit breaker and stops this stage.
+                logger.warning(
+                    "[index source budget %d/%d] [%s] %s: %s",
+                    index + 1,
+                    len(source_order),
+                    source_name,
+                    target.canonical_id,
+                    exc,
+                )
+                errors.append(f"[{source_name}] (StageBudgetExceeded) {exc}")
+                break
             except Exception as exc:
                 error_type, error_reason = summarize_exception(exc)
                 duration_ms = int((time.time() - attempt_start) * 1000)
@@ -1245,6 +1399,7 @@ class DataFetcherManager:
         }
         errors: List[str] = []
         request_start = time.time()
+        deadline = stage_deadline("realtime_quote")
         source_order = self._CN_INDEX_REALTIME_SOURCE_ORDER
 
         for index, (source_name, source_kind) in enumerate(source_order):
@@ -1255,6 +1410,18 @@ class DataFetcherManager:
             provider_symbol = self._cn_index_realtime_provider_symbol(
                 target, source_name, source_kind
             )
+
+            remaining = resolve_stage_remaining("realtime_quote", deadline)
+            if remaining is not None and remaining <= 0:
+                logger.warning(
+                    "[index realtime budget exhausted %d/%d] %s: %s",
+                    index + 1,
+                    len(source_order),
+                    target.canonical_id,
+                    stage_budget_failure_message("realtime_quote"),
+                )
+                errors.append(f"[budget] {stage_budget_failure_message('realtime_quote')}")
+                break
 
             if not provider_symbol:
                 reason = (
@@ -1325,17 +1492,22 @@ class DataFetcherManager:
                     provider=source_name,
                     operation="get_realtime_quote",
                 )
+                lock_deadline = (
+                    None if deadline is None else deadline + _STAGE_BUDGET_GRACE_SECONDS
+                )
                 if source_kind == "index":
                     quote = self._call_fetcher_method(
                         fetcher,
                         "get_index_realtime_quote",
                         target.canonical_id,
+                        lock_deadline=lock_deadline,
                     )
                 elif source_kind == "tickflow":
                     quote = self._call_fetcher_method(
                         fetcher,
                         "get_realtime_quote",
                         provider_symbol,
+                        lock_deadline=lock_deadline,
                     )
                 else:
                     quote = self._call_fetcher_method(
@@ -1343,6 +1515,7 @@ class DataFetcherManager:
                         "get_realtime_quote",
                         provider_symbol,
                         source=source_kind,
+                        lock_deadline=lock_deadline,
                     )
                 duration_ms = int((time.time() - attempt_start) * 1000)
                 if quote is not None and not self._quote_matches_target(quote, target, provider_symbol):
@@ -1392,6 +1565,17 @@ class DataFetcherManager:
                     reason,
                 )
                 errors.append(f"[{source_name}] {reason}")
+            except StageBudgetExceeded as exc:
+                logger.warning(
+                    "[index realtime budget %d/%d] [%s] %s: %s",
+                    index + 1,
+                    len(source_order),
+                    source_name,
+                    target.canonical_id,
+                    exc,
+                )
+                errors.append(f"[{source_name}] (StageBudgetExceeded) {exc}")
+                break
             except Exception as exc:
                 error_type, error_reason = summarize_exception(exc)
                 duration_ms = int((time.time() - attempt_start) * 1000)
@@ -1494,7 +1678,10 @@ class DataFetcherManager:
                 continue
             try:
                 name = self._call_fetcher_method(
-                    fetcher, "get_stock_name", provider_symbol
+                    fetcher,
+                    "get_stock_name",
+                    provider_symbol,
+                    lock_deadline=self._name_lookup_lock_deadline(),
                 )
             except Exception as exc:
                 logger.warning(
@@ -2032,6 +2219,8 @@ class DataFetcherManager:
         fetchers = self._get_fetchers_snapshot()
         errors = []
         request_start = time.time()
+        # 整条 fallback 链的累计预算（单股日线阶段），避免 N 个源各自吃满单源超时。
+        deadline = stage_deadline("daily_data")
 
         # 快速路径：美股使用专用数据源路由；港股先过滤不支持港股日线的数据源
         #   - 配置长桥凭据后: Longbridge 为首选, YFinance/AkShare 兜底
@@ -2089,6 +2278,16 @@ class DataFetcherManager:
                     if not self._is_daily_source_available(fetcher, market):
                         errors.append(self._daily_source_unavailable_error(fetcher))
                         break
+                    remaining = resolve_stage_remaining("daily_data", deadline)
+                    if remaining is not None and remaining <= 0:
+                        logger.warning(
+                            "[data source budget exhausted] %s %s: %s",
+                            log_market_label,
+                            stock_code,
+                            stage_budget_failure_message("daily_data"),
+                        )
+                        errors.append(f"[budget] {stage_budget_failure_message('daily_data')}")
+                        break
                     attempt_start = time.time()
                     try:
                         role = "primary" if src_name == source_order[0] else "fallback"
@@ -2108,6 +2307,10 @@ class DataFetcherManager:
                             start_date=start_date,
                             end_date=end_date,
                             days=days,
+                            lock_deadline=(
+                                None if deadline is None
+                                else deadline + _STAGE_BUDGET_GRACE_SECONDS
+                            ),
                         )
                         if df is not None and not df.empty:
                             duration_ms = int((time.time() - attempt_start) * 1000)
@@ -2140,6 +2343,18 @@ class DataFetcherManager:
                         )
                         if df is not None and df.empty:
                             self._record_daily_source_success(fetcher, market)
+                    except StageBudgetExceeded as e:
+                        # 锁等待预算耗尽：不是数据源故障，不计入熔断，直接结束本阶段。
+                        logger.warning(
+                            "[data source budget %d/%d] [%s] %s: %s",
+                            attempt,
+                            total_fetchers,
+                            fetcher.name,
+                            stock_code,
+                            e,
+                        )
+                        errors.append(f"[{fetcher.name}] (StageBudgetExceeded) {e}")
+                        break
                     except Exception as e:
                         error_type, error_reason = summarize_exception(e)
                         error_msg = f"[{fetcher.name}] ({error_type}) {error_reason}"
@@ -2176,6 +2391,15 @@ class DataFetcherManager:
             if not self._is_daily_source_available(fetcher, market):
                 errors.append(self._daily_source_unavailable_error(fetcher))
                 continue
+            remaining = resolve_stage_remaining("daily_data", deadline)
+            if remaining is not None and remaining <= 0:
+                logger.warning(
+                    "[data source budget exhausted] %s: %s",
+                    stock_code,
+                    stage_budget_failure_message("daily_data"),
+                )
+                errors.append(f"[budget] {stage_budget_failure_message('daily_data')}")
+                break
             attempt_start = time.time()
             fallback_to = fetchers[attempt].name if attempt < total_fetchers else None
             try:
@@ -2194,7 +2418,11 @@ class DataFetcherManager:
                     stock_code=stock_code,
                     start_date=start_date,
                     end_date=end_date,
-                    days=days
+                    days=days,
+                    lock_deadline=(
+                        None if deadline is None
+                        else deadline + _STAGE_BUDGET_GRACE_SECONDS
+                    ),
                 )
                 
                 if df is not None and not df.empty:
@@ -2229,6 +2457,18 @@ class DataFetcherManager:
                 if df is not None and df.empty:
                     self._record_daily_source_success(fetcher, market)
 
+            except StageBudgetExceeded as e:
+                # 锁等待预算耗尽：不是数据源故障，不计入熔断，直接结束本阶段。
+                logger.warning(
+                    "[data source budget %d/%d] [%s] %s: %s",
+                    attempt,
+                    total_fetchers,
+                    fetcher.name,
+                    stock_code,
+                    e,
+                )
+                errors.append(f"[{fetcher.name}] (StageBudgetExceeded) {e}")
+                break
             except Exception as e:
                 error_type, error_reason = summarize_exception(e)
                 error_msg = f"[{fetcher.name}] ({error_type}) {error_reason}"
@@ -2368,12 +2608,18 @@ class DataFetcherManager:
                 )
                 return 0
             try:
+                # 预取是可选加速：锁等待同样有界，避免预取把整批报价堵死。
+                prefetch_budget = get_stage_budget_seconds("realtime_quote")
+                lock_deadline = (
+                    None if prefetch_budget <= 0 else time.monotonic() + prefetch_budget
+                )
                 return int(
                     self._call_fetcher_method(
                         fetcher,
                         "prefetch_realtime_quotes",
                         stock_codes,
                         batch_size=100 if prefetch_source == "tickplus" else getattr(config, "tickflow_batch_size", 100),
+                        lock_deadline=lock_deadline,
                     )
                     or 0
                 )
@@ -2420,12 +2666,18 @@ class DataFetcherManager:
             return 0
 
         try:
+            # 预取是可选加速：锁等待有界，避免预取把整批分析堵死。
+            prefetch_budget = get_stage_budget_seconds("daily_data")
+            lock_deadline = (
+                None if prefetch_budget <= 0 else time.monotonic() + prefetch_budget
+            )
             return int(
                 self._call_fetcher_method(
                     fetcher,
                     "prefetch_daily_klines",
                     stock_codes,
                     days=days,
+                    lock_deadline=lock_deadline,
                 )
                 or 0
             )
@@ -2694,6 +2946,8 @@ class DataFetcherManager:
             for source in config.realtime_source_priority.split(',')
             if source.strip()
         ]
+        # 报价阶段累计预算：单股报价链不应吃掉整个分析的时间预算。
+        quote_deadline = stage_deadline("realtime_quote")
         
         errors = []
         failed_sources: List[str] = []
@@ -2703,12 +2957,25 @@ class DataFetcherManager:
         primary_fallback_from: Optional[str] = None
         
         for source_index, source in enumerate(source_priority):
+            remaining = resolve_stage_remaining("realtime_quote", quote_deadline)
+            if remaining is not None and remaining <= 0:
+                logger.warning(
+                    "[realtime quote] %s %s",
+                    stock_code,
+                    stage_budget_failure_message("realtime_quote"),
+                )
+                errors.append(f"[budget] {stage_budget_failure_message('realtime_quote')}")
+                break
             attempt_start = time.time()
             fallback_to = source_priority[source_index + 1] if source_index + 1 < len(source_priority) else None
             fetcher = None
             try:
                 quote = None
-                
+                lock_deadline = (
+                    None if quote_deadline is None
+                    else quote_deadline + _STAGE_BUDGET_GRACE_SECONDS
+                )
+
                 if source == "efinance":
                     fetcher = self._get_fetcher_by_name("EfinanceFetcher", capability="realtime_quote")
                     if fetcher is not None and hasattr(fetcher, 'get_realtime_quote'):
@@ -2717,7 +2984,10 @@ class DataFetcherManager:
                             provider=fetcher.name,
                             operation="get_realtime_quote",
                         )
-                        quote = self._call_fetcher_method(fetcher, 'get_realtime_quote', stock_code)
+                        quote = self._call_fetcher_method(
+                            fetcher, 'get_realtime_quote', stock_code,
+                            lock_deadline=lock_deadline,
+                        )
                 
                 elif source == "akshare_em":
                     fetcher = self._get_fetcher_by_name("AkshareFetcher", capability="realtime_quote")
@@ -2727,7 +2997,10 @@ class DataFetcherManager:
                             provider=fetcher.name,
                             operation="get_realtime_quote",
                         )
-                        quote = self._call_fetcher_method(fetcher, 'get_realtime_quote', stock_code, source="em")
+                        quote = self._call_fetcher_method(
+                            fetcher, 'get_realtime_quote', stock_code, source="em",
+                            lock_deadline=lock_deadline,
+                        )
                 
                 elif source == "akshare_sina":
                     fetcher = self._get_fetcher_by_name("AkshareFetcher", capability="realtime_quote")
@@ -2737,7 +3010,10 @@ class DataFetcherManager:
                             provider=fetcher.name,
                             operation="get_realtime_quote",
                         )
-                        quote = self._call_fetcher_method(fetcher, 'get_realtime_quote', stock_code, source="sina")
+                        quote = self._call_fetcher_method(
+                            fetcher, 'get_realtime_quote', stock_code, source="sina",
+                            lock_deadline=lock_deadline,
+                        )
                 
                 elif source in ("tencent", "akshare_qq"):
                     fetcher = self._get_fetcher_by_name("AkshareFetcher", capability="realtime_quote")
@@ -2747,7 +3023,10 @@ class DataFetcherManager:
                             provider=fetcher.name,
                             operation="get_realtime_quote",
                         )
-                        quote = self._call_fetcher_method(fetcher, 'get_realtime_quote', stock_code, source="tencent")
+                        quote = self._call_fetcher_method(
+                            fetcher, 'get_realtime_quote', stock_code, source="tencent",
+                            lock_deadline=lock_deadline,
+                        )
                 
                 elif source == "tushare":
                     fetcher = self._get_fetcher_by_name("TushareFetcher", capability="realtime_quote")
@@ -2757,7 +3036,10 @@ class DataFetcherManager:
                             provider=fetcher.name,
                             operation="get_realtime_quote",
                         )
-                        quote = self._call_fetcher_method(fetcher, 'get_realtime_quote', raw_stock_code or stock_code)
+                        quote = self._call_fetcher_method(
+                            fetcher, 'get_realtime_quote', raw_stock_code or stock_code,
+                            lock_deadline=lock_deadline,
+                        )
 
                 elif source in {"tickplus", "tickflow"}:
                     fetcher_name = "TickPlusFetcher" if source == "tickplus" else "TickFlowFetcher"
@@ -2768,7 +3050,10 @@ class DataFetcherManager:
                             provider=fetcher.name,
                             operation="get_realtime_quote",
                         )
-                        quote = self._call_fetcher_method(fetcher, 'get_realtime_quote', raw_stock_code or stock_code)
+                        quote = self._call_fetcher_method(
+                            fetcher, 'get_realtime_quote', raw_stock_code or stock_code,
+                            lock_deadline=lock_deadline,
+                        )
 
                 provider_name = fetcher.name if fetcher is not None else source
                 if analysis_target is not None and quote is not None and not self._quote_matches_target(quote, analysis_target):
@@ -2833,6 +3118,11 @@ class DataFetcherManager:
                     if primary_quote is None:
                         failed_sources.append(source)
                     
+            except StageBudgetExceeded as e:
+                # 锁等待预算耗尽：报价链直接收敛，已经拿到的 primary 仍然返回。
+                logger.warning("[realtime quote] %s budget stop: %s", stock_code, e)
+                errors.append(f"[{source}] (StageBudgetExceeded) {e}")
+                break
             except Exception as e:
                 error_msg = f"[{source}] failed: {str(e)}"
                 error_type, error_reason = summarize_exception(e)
@@ -2944,9 +3234,18 @@ class DataFetcherManager:
             aliases.add(f"{target.normalized_code}.HK")
         return _normalize_index_key(code) in {_normalize_index_key(alias) for alias in aliases if alias}
 
+    def _name_lookup_lock_deadline(self) -> Optional[float]:
+        """Bound optional name/list lookups so they cannot park a worker forever."""
+        budget = get_stage_budget_seconds("realtime_quote")
+        return None if budget <= 0 else time.monotonic() + budget
+
     def _try_fetcher_quote(self, stock_code: str, fetcher_name: str,
                            *, analysis_target: Optional[AnalysisTarget] = None, **kw):
-        """Try to get a realtime quote from a named fetcher; returns quote or None."""
+        """Try to get a realtime quote from a named fetcher; returns quote or None.
+
+        The lock wait is bounded by the remaining quote-stage budget so a hung
+        primary cannot stall the US/HK dedicated chains either.
+        """
         fetcher = self._get_fetcher_by_name(fetcher_name, capability="realtime_quote")
         if fetcher is None or not hasattr(fetcher, 'get_realtime_quote'):
             record_provider_run(
@@ -2958,14 +3257,21 @@ class DataFetcherManager:
                 error_message="fetcher unavailable",
             )
             return None
+        quote_budget = get_stage_budget_seconds("realtime_quote")
         attempt_start = time.time()
+        lock_deadline = (
+            None if quote_budget <= 0 else time.monotonic() + quote_budget
+        )
         try:
             record_provider_run_started(
                 data_type="realtime_quote",
                 provider=fetcher.name,
                 operation="get_realtime_quote",
             )
-            q = self._call_fetcher_method(fetcher, 'get_realtime_quote', stock_code, **kw)
+            q = self._call_fetcher_method(
+                fetcher, 'get_realtime_quote', stock_code,
+                lock_deadline=lock_deadline, **kw,
+            )
             if analysis_target is not None and q is not None and not self._quote_matches_target(q, analysis_target):
                 raise ValueError("Realtime provider returned another target")
             if q is not None and q.has_basic_data():
@@ -3094,7 +3400,10 @@ class DataFetcherManager:
                     provider=fetcher_name,
                     operation="get_chip_distribution",
                 )
-                chip = self._call_fetcher_method(fetcher, 'get_chip_distribution', stock_code)
+                chip = self._call_fetcher_method(
+                    fetcher, 'get_chip_distribution', stock_code,
+                    lock_deadline=self._name_lookup_lock_deadline(),
+                )
                 latency_ms = int((time.time() - attempt_start) * 1000)
                 if _is_meaningful_chip_distribution(chip):
                     record_provider_run(
@@ -3225,7 +3534,10 @@ class DataFetcherManager:
             if not self._is_fetcher_available(fetcher, capability="stock_name"):
                 continue
             try:
-                name = self._call_fetcher_method(fetcher, 'get_stock_name', stock_code)
+                name = self._call_fetcher_method(
+                    fetcher, 'get_stock_name', stock_code,
+                    lock_deadline=self._name_lookup_lock_deadline(),
+                )
                 if is_meaningful_stock_name(name, stock_code):
                     self._cache_stock_name(stock_code, name)
                     logger.info(f"[stock name] fetched from {fetcher.name}: {stock_code} -> {name}")
@@ -3385,7 +3697,10 @@ class DataFetcherManager:
             if not self._is_fetcher_available(fetcher, capability="stock_list"):
                 continue
             try:
-                stock_list = self._call_fetcher_method(fetcher, 'get_stock_list')
+                stock_list = self._call_fetcher_method(
+                    fetcher, 'get_stock_list',
+                    lock_deadline=self._name_lookup_lock_deadline(),
+                )
                 if stock_list is not None and not stock_list.empty:
                     cache_updates: Dict[str, str] = {}
                     for _, row in stock_list.iterrows():

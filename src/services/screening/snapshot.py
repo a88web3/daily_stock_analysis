@@ -26,7 +26,11 @@ from data_provider.tushare_fetcher import (
     _build_tushare_token_scope,
     is_tushare_permission_error,
 )
-from src.services.screening.source_guard import call_with_timeout, parse_source_timeout_seconds
+from src.services.screening.source_guard import (
+    SourceCallTimeout,
+    call_with_timeout,
+    parse_source_timeout_seconds,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +46,26 @@ _EM_LAST_REQUEST_AT = 0.0
 _EM_LOCK = threading.Lock()
 _SOURCE_HEALTH: dict[str, dict[str, object]] = {}
 _SOURCE_HEALTH_LOCK = threading.Lock()
+
+
+def _pagination_deadline() -> float | None:
+    """Total budget for one paginated snapshot fetch (``None`` = unbounded)."""
+    timeout = _snapshot_call_timeout_seconds()
+    return None if timeout is None else time.monotonic() + timeout
+
+
+def _ensure_pagination_budget(source: str, page: int, deadline: float | None) -> None:
+    """Stop paginating once the whole-fetch budget is spent.
+
+    Per-page HTTP timeouts only bound a single round trip; a slow-dripping or
+    rate-limited endpoint would otherwise page forever after the caller's
+    ``call_with_timeout`` already gave up on it.
+    """
+    if deadline is None or time.monotonic() < deadline:
+        return
+    raise SourceCallTimeout(
+        f"snapshot source {source} exceeded its total pagination budget at page {page}"
+    )
 
 
 def fetch_cn_snapshot(source: str = "efinance") -> pd.DataFrame:
@@ -476,6 +500,11 @@ def _fetch_sina() -> pd.DataFrame:
     PB, turnover and market-cap fields. It gives the screening engine another non-wrapper,
     non-Eastmoney-first snapshot option before falling back to Eastmoney-heavy
     sources.
+
+    Each page already has a request timeout; the loop additionally carries a
+    total deadline so a slowly-dripping endpoint cannot keep paginating past the
+    caller's budget (the outer ``call_with_timeout`` would otherwise abandon a
+    thread that keeps issuing requests).
     """
     url = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData"
     page = 1
@@ -483,7 +512,9 @@ def _fetch_sina() -> pd.DataFrame:
     # pagination round trips without changing the response contract.
     page_size = 100
     all_items = []
+    deadline = _pagination_deadline()
     while True:
+        _ensure_pagination_budget("sina", page, deadline)
         resp = requests.get(
             url,
             params={
@@ -530,8 +561,10 @@ def _fetch_em_datacenter() -> pd.DataFrame:
     all_items = []
     page = 1
     page_size = 500
+    deadline = _pagination_deadline()
 
     while True:
+        _ensure_pagination_budget("em_datacenter", page, deadline)
         params = {
             "st": "SECURITY_CODE",
             "sr": "1",
