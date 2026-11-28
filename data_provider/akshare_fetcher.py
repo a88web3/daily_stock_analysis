@@ -1913,7 +1913,13 @@ class AkshareFetcher(BaseFetcher):
             import time as _time
             api_start = _time.time()
             
-            df = ak.stock_cyq_em(symbol=stock_code)
+            # 使用已有的 _akshare_call_with_timeout 包装，防止长期阻塞
+            df = _akshare_call_with_timeout(
+                ak.stock_cyq_em,
+                timeout=self._history_call_timeout,
+                call_name="ak.stock_cyq_em",
+                symbol=stock_code,
+            )
             
             api_elapsed = _time.time() - api_start
             
@@ -1948,6 +1954,9 @@ class AkshareFetcher(BaseFetcher):
             )
             return chip
             
+        except TimeoutError as e:
+            logger.warning(f"[API Timeout] ak.stock_cyq_em timed out for {stock_code}: {e}")
+            return None
         except Exception as e:
             logger.error(f"[API Error] Failed to fetch chip distribution for {stock_code}: {e}")
             return None
@@ -2007,8 +2016,12 @@ class AkshareFetcher(BaseFetcher):
             self._set_random_user_agent()
             self._enforce_rate_limit()
 
-            # 使用 akshare 获取指数行情（新浪财经接口）
-            df = ak.stock_zh_index_spot_sina()
+            # 使用 akshare 获取指数行情（新浪财经接口），带超时保护
+            df = _akshare_call_with_timeout(
+                ak.stock_zh_index_spot_sina,
+                timeout=self._history_call_timeout,
+                call_name="ak.stock_zh_index_spot_sina",
+            )
 
             results = []
             if df is not None and not df.empty:
