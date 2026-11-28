@@ -234,3 +234,9 @@
 - 改动：`POST /api/v1/backtest/run` 改为 202+`task_id`（复用 DSA-22 已验证的 `submit_background_task` 模式，参数校验保持同步 400）；新增 `GET /backtest/run/{task_id}` 轮询状态与类型化结果（结果契约漂移降级为可诊断 error，不 500）；前端 `backtestApi.run()` 内部改为提交+3s 轮询（15min 上限），**对外签名不变**，页面零改动，并支持 onTick 进度回调。
 - 真实端到端验收（重载后）：提交 **5.4ms 返回 202**（此前同步 ~150s 顶穿 30s axios 超时造成假失败）；轮询 processing(10) → ~110s 后 completed(100)，result 与同步路径一致（processed=6/saved=6/insufficient=6，非交易日语义正确）；未知 task 返回 404 `backtest_run_task_not_found` 并说明重启丢失语义。
 - 测试：`tests/test_backtest_async_run.py` 8 passed；回测全族（service/engine/summary/compat/async）**112 passed**；`tsc --noEmit` 干净；前端 `BacktestPage.test.tsx` 21 passed；`npm run build` 成功并已刷新 `static/`（未追踪，按既有构建部署方式，不入库）。
+
+### 收尾全量回归（2026-11-28 21:3x，DSA-25 后独占运行）
+
+- `pytest tests -m "not network"` → **9412 passed / 37 failed / 5 skipped**（7m07s）。
+- 与原始基线 `28d13dd`（worktree 同环境）失败集合逐项 diff：**新增 0 / 消除 0**；34 个失败用例全部为基线既有环境问题（真实 `.env` 通道配置污染用例假设，归 DSA-01）。
+- Git：`1748452..1bfe2cb` 共 10 个提交已推送 origin/main（DSA-19/17/18+12/09/20/24/23/22/12-followup/25），工作树干净。
