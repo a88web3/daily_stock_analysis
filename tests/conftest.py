@@ -249,3 +249,39 @@ class _ThreadlessTestClient:
 
 fastapi.testclient.TestClient = _ThreadlessTestClient
 starlette.testclient.TestClient = _ThreadlessTestClient
+
+
+# ---------------------------------------------------------------------------
+# Test isolation: never contend with the live instance's market-review lock.
+#
+# Several market-context tests pass stub configs without ``database_path``, so
+# ``market_review_lock_path`` falls back to ``./data/market_review.lock`` — the
+# same file a running WebUI instance holds while generating a review. Tests
+# then silently wait on the production lock instead of exercising their own
+# path (observed: 45–128s waits and false failures while a hung review held the
+# lock). Point the lock at a per-session tmp dir so tests are hermetic.
+# ---------------------------------------------------------------------------
+import pytest
+
+
+@pytest.fixture(autouse=True, scope="function")
+def _isolated_market_review_lock_path(tmp_path_factory):
+    import src.core.market_review_lock as _mrl
+
+    lock_dir = tmp_path_factory.mktemp("market_review_lock")
+    original = _mrl.market_review_lock_path
+
+    def _patched(config):
+        # Only redirect *stub* configs without database_path (the production-
+        # lock contention case). Tests that set an explicit/relative path —
+        # e.g. test_relative_database_path_lock_follows_cwd verifying cwd
+        # semantics — must keep the real resolution behavior.
+        if getattr(config, "database_path", None):
+            return original(config)
+        return lock_dir / "market_review.lock"
+
+    _mrl.market_review_lock_path = _patched
+    try:
+        yield
+    finally:
+        _mrl.market_review_lock_path = original

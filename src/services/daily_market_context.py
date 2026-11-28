@@ -42,6 +42,10 @@ _MARKET_REVIEW_LOCK_WAIT_INITIAL_INTERVAL_SECONDS = 0.5
 _MARKET_REVIEW_LOCK_WAIT_MAX_INTERVAL_SECONDS = 5.0
 _MARKET_REVIEW_LOCK_WAIT_BACKOFF_MULTIPLIER = 1.5
 _MARKET_REVIEW_LOCK_WAIT_MAX_ATTEMPTS = 40
+# DSA-20: attempts alone allow ~200s of backoff (40 * up to 5s), which parks a
+# single-stock analysis behind a slow/hung market review. Cap the *wall clock*
+# of the whole wait so the stock degrades to "no daily context" instead.
+_MARKET_REVIEW_LOCK_WAIT_MAX_SECONDS = 45.0
 
 _RISK_PATTERNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("high_risk", ("高风险", "风险偏高", "风险较高", "high risk", "elevated risk")),
@@ -510,7 +514,17 @@ class DailyMarketContextService:
         persist_market_review_history: bool = True,
     ) -> Optional[DailyMarketContext]:
         wait_interval = _MARKET_REVIEW_LOCK_WAIT_INITIAL_INTERVAL_SECONDS
+        wait_started = time.monotonic()
         for attempt in range(_MARKET_REVIEW_LOCK_WAIT_MAX_ATTEMPTS):
+            if time.monotonic() - wait_started >= _MARKET_REVIEW_LOCK_WAIT_MAX_SECONDS:
+                logger.warning(
+                    "Market review context lock wait exceeded %.0fs wall clock; "
+                    "allowing analysis to continue: region=%s, target_date=%s",
+                    _MARKET_REVIEW_LOCK_WAIT_MAX_SECONDS,
+                    region,
+                    target_date.isoformat(),
+                )
+                return None
             context = self._load_same_day_history(
                 region=region,
                 target_date=target_date,
@@ -571,7 +585,12 @@ class DailyMarketContextService:
                 region,
                 target_date.isoformat(),
             )
-            time.sleep(wait_interval)
+            remaining = _MARKET_REVIEW_LOCK_WAIT_MAX_SECONDS - (
+                time.monotonic() - wait_started
+            )
+            if remaining <= 0:
+                break
+            time.sleep(min(wait_interval, remaining))
             wait_interval = min(
                 wait_interval * _MARKET_REVIEW_LOCK_WAIT_BACKOFF_MULTIPLIER,
                 _MARKET_REVIEW_LOCK_WAIT_MAX_INTERVAL_SECONDS,
