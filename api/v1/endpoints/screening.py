@@ -103,6 +103,22 @@ def _service(config: Config, db_manager: Any = None) -> ScreeningService:
     return ScreeningService(config=config, db_manager=usable_db)
 
 
+def _ledger_call(db_manager: Any, method_name: str, *args, **kwargs) -> Any:
+    """Best-effort screening task ledger write (DSA-22).
+
+    The ledger is restart diagnostics, not a product dependency: stub DBs in
+    tests and older managers may not expose these methods, and any failure must
+    never affect the screening flow itself.
+    """
+    method = getattr(db_manager, method_name, None)
+    if not callable(method):
+        return None
+    try:
+        return method(*args, **kwargs)
+    except Exception:  # noqa: BLE001 - ledger is fail-open by design.
+        return None
+
+
 def _screening_task_not_found(task_id: str) -> HTTPException:
     return api_error(
         404,
@@ -201,6 +217,10 @@ def screening_start_screen_task(
 ) -> ScreeningScreenAccepted:
     task_id = uuid.uuid4().hex
     task_queue = get_task_queue()
+    # DSA-22: 提交即落台账。进程重启后，遗留 running 行会在启动钩子里被标记
+    # interrupted，状态端点据此返回可诊断终态而不是裸 404。
+    _ledger_call(db_manager, "record_screening_task_start",
+                 task_id=task_id, strategy=request.strategy, market=request.market)
 
     def run_screen() -> Dict[str, Any]:
         task_queue.update_task_progress(
@@ -208,22 +228,35 @@ def screening_start_screen_task(
             20,
             "正在执行选股，外部数据源较慢时会持续后台运行",
         )
+        _ledger_call(db_manager, "update_screening_task_ledger", task_id,
+                     progress=20, message="正在执行选股")
 
         def report_progress(progress: int, message: str) -> None:
             task_queue.update_task_progress(task_id, progress, message)
+            _ledger_call(db_manager, "update_screening_task_ledger", task_id,
+                         progress=progress, message=message)
 
-        result = _service(config, db_manager).screen(
-            strategy=request.strategy,
-            market=request.market,
-            max_results=request.max_results,
-            selection_seed=request.variant_seed,
-            progress_callback=report_progress,
-        )
+        try:
+            result = _service(config, db_manager).screen(
+                strategy=request.strategy,
+                market=request.market,
+                max_results=request.max_results,
+                selection_seed=request.variant_seed,
+                progress_callback=report_progress,
+            )
+        except Exception as exc:  # noqa: BLE001 - mirror terminal state to ledger, then re-raise.
+            _ledger_call(db_manager, "update_screening_task_ledger", task_id,
+                         status="failed", message="选股执行失败",
+                         error=str(exc)[:500], finished=True)
+            raise
         task_queue.update_task_progress(
             task_id,
             98,
             f"选股已完成，正在整理 {result.get('candidate_count', 0)} 条候选",
         )
+        _ledger_call(db_manager, "update_screening_task_ledger", task_id,
+                     status="completed", progress=100, message="选股已完成",
+                     run_id=result.get("run_id"), finished=True)
         return result
 
     task = task_queue.submit_background_task(
@@ -247,9 +280,39 @@ def screening_start_screen_task(
 
 
 @router.get("/screen/tasks/{task_id}", response_model=ScreeningScreenTaskStatus)
-def screening_screen_task_status(task_id: str) -> ScreeningScreenTaskStatus:
+def screening_screen_task_status(
+    task_id: str,
+    db_manager: DatabaseManager = Depends(get_database_manager),
+) -> ScreeningScreenTaskStatus:
     task = get_task_queue().get_task(task_id)
     if task is None or task.report_type != "screening_screen":
+        # DSA-22: 内存队列不跨重启。查台账：服务重启导致的中断返回可诊断的
+        # interrupted/failed 终态（附 run_id 时前端还能走历史恢复），只有台账
+        # 也没有记录才维持原 404。
+        ledger = _ledger_call(db_manager, "get_screening_task_ledger", task_id)
+        if isinstance(ledger, dict) and ledger.get("status") == "completed" and ledger.get("run_id"):
+            # 完成后才重启：结果已在 screening_runs，直接恢复，前端无需重跑。
+            run = _ledger_call(db_manager, "get_screening_run", str(ledger["run_id"]))
+            if isinstance(run, dict) and isinstance(run.get("result"), dict):
+                return ScreeningScreenTaskStatus(
+                    task_id=task_id,
+                    trace_id=ledger.get("task_id"),
+                    status="completed",
+                    progress=100,
+                    message="选股已完成（从历史记录恢复）",
+                    error=None,
+                    result=run["result"],
+                )
+        if isinstance(ledger, dict) and ledger.get("status") in {"running", "interrupted", "failed"}:
+            return ScreeningScreenTaskStatus(
+                task_id=task_id,
+                trace_id=ledger.get("task_id"),
+                status="failed",
+                progress=int(ledger.get("progress") or 0),
+                message=ledger.get("message") or "任务因服务重启中断",
+                error=ledger.get("error") or "服务在处理该任务期间被重启",
+                result=None,
+            )
         raise _screening_task_not_found(task_id)
 
     result = task.result if task.status == QueueTaskStatus.COMPLETED and isinstance(task.result, dict) else None

@@ -340,6 +340,35 @@ class ScreeningRun(Base):
     )
 
 
+class ScreeningTaskLedger(Base):
+    """DSA-22: 选股后台任务生命周期台账（跨进程重启可诊断）。
+
+    ``screening_runs`` 只在任务成功结束时写入（结果历史语义），飞行中的任务
+    重启后无任何痕迹，前端只能看到裸 404。本表在任务提交时即落库、进度/终态
+    随更新点写回，进程重启时遗留的 ``running`` 行会被标记为 ``interrupted``，
+    状态端点据此返回可诊断终态而非 404。与历史表分离，绝不改写 runs 语义。
+    """
+
+    __tablename__ = 'screening_task_ledger'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    task_id = Column(String(64), nullable=False, unique=True, index=True)
+    strategy = Column(String(64), nullable=False, default="")
+    market = Column(String(16), nullable=False, default="cn")
+    status = Column(String(16), nullable=False, default="running", index=True)
+    progress = Column(Integer, nullable=False, default=0)
+    message = Column(Text)
+    error = Column(Text)
+    run_id = Column(String(64))
+    created_at = Column(DateTime, default=utc_naive_now, nullable=False)
+    updated_at = Column(DateTime, default=utc_naive_now, onupdate=utc_naive_now, nullable=False)
+    finished_at = Column(DateTime)
+
+    __table_args__ = (
+        Index('ix_screening_ledger_status_created', 'status', 'created_at'),
+    )
+
+
 class AnalysisHistory(Base):
     """
     分析结果历史记录模型
@@ -2869,6 +2898,175 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             if row is None:
                 return None
             return self._screening_run_to_dict(row, include_result=True)
+
+    # ------------------------------------------------------------------
+    # DSA-22: screening task ledger (restart-survivable task lifecycle)
+    # ------------------------------------------------------------------
+
+    def record_screening_task_start(
+        self,
+        *,
+        task_id: str,
+        strategy: str,
+        market: str,
+    ) -> bool:
+        """Insert one ledger row when a screening task is accepted.
+
+        Fail-open like every other history write: the ledger is diagnostics,
+        it must never block or fail the screening pipeline itself.
+        """
+        normalized_task_id = str(task_id or "").strip()
+        if not normalized_task_id:
+            return False
+        try:
+            def _write(session: Session) -> bool:
+                row = session.execute(
+                    select(ScreeningTaskLedger).where(
+                        ScreeningTaskLedger.task_id == normalized_task_id
+                    )
+                ).scalar_one_or_none()
+                if row is not None:
+                    return True
+                session.add(
+                    ScreeningTaskLedger(
+                        task_id=normalized_task_id,
+                        strategy=str(strategy or "").strip() or "unknown",
+                        market=str(market or "").strip() or "cn",
+                        status="running",
+                        progress=0,
+                        message="任务已提交",
+                    )
+                )
+                return True
+
+            return bool(self._run_write_transaction(
+                f"record_screening_task_start[{normalized_task_id}]", _write,
+            ))
+        except Exception as exc:
+            logger.warning(
+                "Screening task ledger start write failed (fail-open): task_id=%s err=%s",
+                normalized_task_id,
+                exc,
+            )
+            return False
+
+    def update_screening_task_ledger(
+        self,
+        task_id: str,
+        *,
+        status: Optional[str] = None,
+        progress: Optional[int] = None,
+        message: Optional[str] = None,
+        error: Optional[str] = None,
+        run_id: Optional[str] = None,
+        finished: bool = False,
+    ) -> bool:
+        """Update the ledger row for one task; fail-open, never raises."""
+        normalized_task_id = str(task_id or "").strip()
+        if not normalized_task_id:
+            return False
+        try:
+            def _write(session: Session) -> bool:
+                row = session.execute(
+                    select(ScreeningTaskLedger).where(
+                        ScreeningTaskLedger.task_id == normalized_task_id
+                    )
+                ).scalar_one_or_none()
+                if row is None:
+                    return False
+                if status is not None:
+                    row.status = str(status)
+                if progress is not None:
+                    try:
+                        row.progress = max(0, min(100, int(progress)))
+                    except (TypeError, ValueError):
+                        pass
+                if message is not None:
+                    row.message = str(message)[:500]
+                if error is not None:
+                    row.error = str(error)[:1000]
+                if run_id:
+                    row.run_id = str(run_id).strip() or None
+                if finished:
+                    row.finished_at = utc_naive_now()
+                return True
+
+            return bool(self._run_write_transaction(
+                f"update_screening_task_ledger[{normalized_task_id}]", _write,
+            ))
+        except Exception as exc:
+            logger.warning(
+                "Screening task ledger update failed (fail-open): task_id=%s err=%s",
+                normalized_task_id,
+                exc,
+            )
+            return False
+
+    def get_screening_task_ledger(self, task_id: str) -> Optional[Dict[str, Any]]:
+        normalized_task_id = str(task_id or "").strip()
+        if not normalized_task_id:
+            return None
+        try:
+            with self.get_session() as session:
+                row = session.execute(
+                    select(ScreeningTaskLedger).where(
+                        ScreeningTaskLedger.task_id == normalized_task_id
+                    )
+                ).scalar_one_or_none()
+                if row is None:
+                    return None
+                return {
+                    "task_id": row.task_id,
+                    "strategy": row.strategy,
+                    "market": row.market,
+                    "status": row.status,
+                    "progress": row.progress,
+                    "message": row.message,
+                    "error": row.error,
+                    "run_id": row.run_id,
+                    "created_at": row.created_at.isoformat() if row.created_at else None,
+                    "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+                    "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+                }
+        except Exception as exc:
+            logger.warning(
+                "Screening task ledger read failed (fail-open): task_id=%s err=%s",
+                normalized_task_id,
+                exc,
+            )
+            return None
+
+    def mark_interrupted_screening_tasks(self) -> int:
+        """Terminate ledger rows left ``running`` by a previous process (DSA-22).
+
+        Called once at API startup. The in-memory task queue does not survive
+        restarts, so any persisted ``running`` row is definitionally orphaned.
+        Returns the number of rows marked ``interrupted``.
+        """
+        try:
+            def _write(session: Session) -> int:
+                rows = session.execute(
+                    select(ScreeningTaskLedger).where(
+                        ScreeningTaskLedger.status == "running"
+                    )
+                ).scalars().all()
+                now = utc_naive_now()
+                for row in rows:
+                    row.status = "interrupted"
+                    row.error = "服务在处理该任务期间被重启，任务已中断，请重新运行选股。"
+                    row.message = "任务因服务重启中断"
+                    row.finished_at = now
+                return len(rows)
+
+            return int(self._run_write_transaction(
+                "mark_interrupted_screening_tasks", _write,
+            ) or 0)
+        except Exception as exc:
+            logger.warning(
+                "Screening task ledger restart reconciliation failed (fail-open): %s",
+                exc,
+            )
+            return 0
 
     @staticmethod
     def _optional_int(value: Any) -> Optional[int]:

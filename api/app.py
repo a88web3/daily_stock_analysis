@@ -295,6 +295,21 @@ async def app_lifespan(app: FastAPI):
     from src.services.name_to_code_resolver import warmup_akshare_cache
 
     warmup_akshare_cache()
+    # DSA-22: 进程重启后，内存任务队列里飞行中的选股任务必然丢失。台账中遗留的
+    # ``running`` 行来自上一个进程，启动时一次性标记为 interrupted，使状态端点
+    # 能返回可诊断终态（含原因）而非裸 404。fail-open，绝不阻断启动。
+    try:
+        from src.storage import DatabaseManager
+
+        interrupted = DatabaseManager.get_instance().mark_interrupted_screening_tasks()
+        if interrupted:
+            logger.info(
+                "Marked %s interrupted screening task(s) after restart", interrupted,
+            )
+    except Exception as exc:  # noqa: BLE001 - reconciliation is best-effort.
+        logger.warning(
+            "Screening task restart reconciliation skipped (fail-open): %s", exc,
+        )
     try:
         yield
     finally:
