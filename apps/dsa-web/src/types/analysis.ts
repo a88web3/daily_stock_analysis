@@ -550,6 +550,12 @@ export interface TaskInfo {
   skills?: string[];
   region?: string;
   assetType?: 'stock' | 'index';
+  /** 是否因超过总时限被队列 watchdog 终止（终态不会再被晚到结果覆盖） */
+  timedOut?: boolean;
+  /** 自进入 PROCESSING 起的已耗时（秒），用于区分“排队”与“慢” */
+  elapsedSeconds?: number;
+  /** 距最近一次进度心跳的秒数；持续增长表示停滞 */
+  stalledSeconds?: number;
 }
 
 /** Task list response */

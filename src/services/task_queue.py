@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import logging
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, Future
 from dataclasses import dataclass, field
@@ -129,6 +131,14 @@ class TaskInfo:
     trace_id: Optional[str] = None
     region: Optional[str] = None
     flow_events: List[Dict[str, Any]] = field(default_factory=list)
+    # 最近一次进度心跳时间（monotonic 基准不可序列化，仅内存使用）。
+    # watchdog 依据 heartbeat 判断任务是否停滞；to_dict 只透出派生出的
+    # 已停滞秒数，避免泄漏本机时钟基准。
+    last_heartbeat: Optional[float] = field(default=None, repr=False)
+    # 任务进入 PROCESSING 的时间（monotonic），用于总耗时预算判定。
+    started_monotonic: Optional[float] = field(default=None, repr=False)
+    # 是否因超过总 deadline 被 watchdog 终止（终态不可被晚到结果覆盖）。
+    timed_out: bool = False
     # 固化去重键：submit 时按 asset_type 分支算好，完成/失败移除时直接使用，
     # 避免 key 生成/移除不一致导致 _analyzing_stocks 残留。
     dedupe_key: Optional[str] = None
@@ -156,7 +166,17 @@ class TaskInfo:
             "original_query": self.original_query,
             "selection_source": self.selection_source,
             "skills": self.skills,
+            "timed_out": self.timed_out,
         }
+        # 慢任务可视化：只透出派生时长，不暴露 monotonic 基准值。
+        now = time.monotonic()
+        if self.started_monotonic is not None:
+            payload["elapsed_seconds"] = round(max(0.0, now - self.started_monotonic), 1)
+        if (
+            self.status == TaskStatus.PROCESSING
+            and self.last_heartbeat is not None
+        ):
+            payload["stalled_seconds"] = round(max(0.0, now - self.last_heartbeat), 1)
         if self.region is not None:
             payload["region"] = self.region
         if self.asset_type is not None:
@@ -191,6 +211,9 @@ class TaskInfo:
             dedupe_key=self.dedupe_key,
             analysis_target=self.analysis_target,
             asset_type=self.asset_type,
+            last_heartbeat=self.last_heartbeat,
+            started_monotonic=self.started_monotonic,
+            timed_out=self.timed_out,
         )
 
 
@@ -754,7 +777,133 @@ class AnalysisTaskQueue:
         return task_snapshot
     
     # ========== 任务执行 ==========
-    
+
+    _TERMINAL_STATUSES = frozenset(
+        {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
+    )
+
+    # 心跳停滞判定：超过此比例的总预算仍未收到进度心跳，视为停滞。
+    _STALL_RATIO = 0.5
+
+    # watchdog 收尾宽限：pipeline 单股取消需要时间回收子进程与锁，
+    # Web 队列在其之上多等一段时间再钉终态，避免与 pipeline 竞争。
+    _DEADLINE_GRACE_SECONDS = 60.0
+
+    def _task_deadline_seconds(self) -> float:
+        """Web 队列单任务总预算（秒）。
+
+        复用 ``PER_STOCK_TIMEOUT_SECONDS``（单股超时隔离上限），从而与
+        pipeline 的单股预算保持一致；再加一个固定的收尾宽限，避免 watchdog
+        早于 pipeline 自身的取消生效而误杀。``0`` 表示不设上限。
+        """
+        try:
+            from src.config import get_config
+
+            raw = getattr(get_config(), "per_stock_timeout_seconds", 0) or 0
+            budget = float(raw)
+        except Exception:  # noqa: BLE001 - watchdog must never crash the queue
+            logger.debug("[TaskQueue] Failed to read per-stock timeout; watchdog disabled")
+            return 0.0
+        if budget <= 0:
+            return 0.0
+        return budget + self._DEADLINE_GRACE_SECONDS
+
+    def _heartbeat_task(self, task_id: str) -> None:
+        """记录一次进度心跳（fail-open，绝不影响主链路）。"""
+        try:
+            with self._data_lock:
+                task = self._tasks.get(task_id)
+                if task is not None and task.status == TaskStatus.PROCESSING:
+                    task.last_heartbeat = time.monotonic()
+        except Exception:  # noqa: BLE001
+            logger.debug("[TaskQueue] Heartbeat update skipped: task_id=%s", task_id)
+
+    def _finalize_timed_out_task(self, task_id: str, deadline: float) -> bool:
+        """把超过总预算的任务钉在 FAILED 终态，并回收并发槽位。
+
+        Returns:
+            True 表示本次调用完成了终态转换（此前不是终态）。
+        """
+        with self._data_lock:
+            task = self._tasks.get(task_id)
+            if task is None or task.status in self._TERMINAL_STATUSES:
+                return False
+
+            task.status = TaskStatus.FAILED
+            task.timed_out = True
+            task.completed_at = datetime.now()
+            task.progress = 100
+            task.error = (
+                f"任务超过总时限 {deadline:g}s 仍未完成，已终止等待（后台调用可能仍在收尾）"
+            )
+            task.message = f"分析超时（>{deadline:g}s），已标记失败"
+            dedupe_key = task.dedupe_key or _dedupe_task_key(
+                task.stock_code,
+                getattr(task, "analysis_target", None),
+            )
+            if self._analyzing_stocks.get(dedupe_key) == task_id:
+                del self._analyzing_stocks[dedupe_key]
+            snapshot = task.copy()
+
+        self._broadcast_event("task_failed", snapshot.to_dict())
+        logger.warning(
+            "[TaskQueue] Task exceeded deadline and was finalized: task_id=%s code=%s deadline=%ss",
+            task_id,
+            snapshot.stock_code,
+            deadline,
+        )
+        return True
+
+    def _start_deadline_watchdog(self, task_id: str, deadline: float) -> threading.Timer:
+        """启动总预算 watchdog（守护线程，进程退出不阻塞）。"""
+        timer = threading.Timer(deadline, self._finalize_timed_out_task, args=(task_id, deadline))
+        timer.daemon = True
+        timer.name = f"task-deadline-{task_id[:8]}"
+        timer.start()
+        return timer
+
+    def _call_with_soft_timeout(
+        self,
+        func: Callable[..., Any],
+        /,
+        *args: Any,
+        timeout_seconds: float,
+        **kwargs: Any,
+    ) -> Any:
+        """在工作线程内给阻塞调用套一层软超时，返回控制权给队列。
+
+        线程无法被强制终止，因此这里只放弃等待：调用仍在后台收尾，
+        但任务槽位与请求线程立即释放。调用方据此把任务钉在终态。
+        """
+        outcome: Dict[str, Any] = {}
+        done = threading.Event()
+
+        def _invoke() -> None:
+            try:
+                outcome["value"] = func(*args, **kwargs)
+            except BaseException as exc:  # noqa: BLE001 - 透传给调用线程
+                outcome["error"] = exc
+            finally:
+                done.set()
+
+        worker = threading.Thread(
+            target=_invoke,
+            name=f"task-body-{threading.current_thread().name}",
+            daemon=True,
+        )
+        worker.start()
+
+        if not done.wait(timeout_seconds):
+            raise TimeoutError(
+                f"{getattr(func, '__name__', 'task')} 超过 {timeout_seconds:g}s 未返回"
+            )
+
+        error = outcome.get("error")
+        if error is not None:
+            raise error
+        return outcome.get("value")
+
+
     def _execute_task(
         self,
         task_id: str,
@@ -790,11 +939,19 @@ class AnalysisTaskQueue:
             portfolio_context = dict(task.portfolio_context) if isinstance(task.portfolio_context, dict) else None
             task.status = TaskStatus.PROCESSING
             task.started_at = datetime.now()
+            task.started_monotonic = time.monotonic()
+            task.last_heartbeat = task.started_monotonic
             task.message = "正在分析中..."
             task.progress = 10
         
         self._broadcast_event("task_started", task.to_dict())
-        
+
+        # 总预算 watchdog：卡死任务不会永久占用线程池槽位。
+        deadline_seconds = self._task_deadline_seconds()
+        watchdog: Optional[threading.Timer] = None
+        if deadline_seconds > 0:
+            watchdog = self._start_deadline_watchdog(task_id, deadline_seconds)
+
         try:
             # 导入分析服务（延迟导入避免循环依赖）
             from src.services.analysis_service import AnalysisService
@@ -804,6 +961,7 @@ class AnalysisTaskQueue:
 
             def _on_progress(progress: int, message: str) -> None:
                 self.update_task_progress(task_id, progress, message)
+                self._heartbeat_task(task_id)
 
             diag_token = None
             if get_current_diagnostic_context() is None:
@@ -815,7 +973,9 @@ class AnalysisTaskQueue:
                     trigger_source=query_source,
                     event_sink=lambda event: self.append_task_flow_event(task_id, event),
                 )
-            result = service.analyze_stock(
+            result = self._call_with_soft_timeout(
+                service.analyze_stock,
+                timeout_seconds=deadline_seconds if deadline_seconds > 0 else float("inf"),
                 stock_code=stock_code,
                 report_type=report_type,
                 force_refresh=force_refresh,
@@ -832,12 +992,13 @@ class AnalysisTaskQueue:
             )
             reset_run_diagnostic_context(diag_token)
             diag_token = None
-            
+
             if result:
-                # 更新任务状态为完成
+                # 更新任务状态为完成；终态（含 watchdog 已钉的 FAILED）不得被覆盖。
                 with self._data_lock:
                     task = self._tasks.get(task_id)
-                    if task:
+                    superseded = task is not None and task.status in self._TERMINAL_STATUSES
+                    if task and not superseded:
                         task.status = TaskStatus.COMPLETED
                         task.progress = 100
                         task.completed_at = datetime.now()
@@ -852,7 +1013,15 @@ class AnalysisTaskQueue:
                         )
                         if dedupe_key in self._analyzing_stocks:
                             del self._analyzing_stocks[dedupe_key]
-                
+
+                if superseded:
+                    logger.warning(
+                        "[TaskQueue] Late result discarded; task already terminal: task_id=%s status=%s",
+                        task_id,
+                        task.status.value,
+                    )
+                    return None
+
                 self._broadcast_event("task_completed", task.to_dict())
                 logger.info(f"[TaskQueue] Task completed: {task_id} ({stock_code})")
                 
@@ -872,7 +1041,8 @@ class AnalysisTaskQueue:
             
             with self._data_lock:
                 task = self._tasks.get(task_id)
-                if task:
+                superseded = task is not None and task.status in self._TERMINAL_STATUSES
+                if task and not superseded:
                     task.status = TaskStatus.FAILED
                     task.completed_at = datetime.now()
                     task.error = error_msg[:200]  # 限制错误信息长度
@@ -886,12 +1056,23 @@ class AnalysisTaskQueue:
                     if dedupe_key in self._analyzing_stocks:
                         del self._analyzing_stocks[dedupe_key]
             
+            if superseded:
+                logger.warning(
+                    "[TaskQueue] Failure ignored; task already terminal: task_id=%s status=%s",
+                    task_id,
+                    task.status.value,
+                )
+                return None
+
             self._broadcast_event("task_failed", task.to_dict())
             
             # 清理过期任务
             self._cleanup_old_tasks()
             
             return None
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
 
     def _execute_background_task(
         self,

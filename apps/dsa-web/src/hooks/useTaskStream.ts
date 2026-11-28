@@ -115,6 +115,11 @@ const toTaskInfo = (data: Record<string, unknown>): TaskInfo => {
     analysisPhase: data.analysis_phase as TaskInfo['analysisPhase'],
     skills: Array.isArray(data.skills) ? data.skills.map(String) : undefined,
     assetType: data.asset_type as TaskInfo['assetType'] | undefined,
+    timedOut: data.timed_out === true,
+    elapsedSeconds:
+      typeof data.elapsed_seconds === 'number' ? data.elapsed_seconds : undefined,
+    stalledSeconds:
+      typeof data.stalled_seconds === 'number' ? data.stalled_seconds : undefined,
   };
 
   if (typeof data.trace_id === 'string' && data.trace_id.trim()) {
