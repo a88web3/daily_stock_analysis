@@ -26,6 +26,15 @@ DatasetQualityStatus = Literal[
 ]
 
 
+class ProviderBreakerHealth(BaseModel):
+    """DSA-04: live circuit-breaker evidence for one provider."""
+
+    state: Literal["closed", "open", "half_open"] = Field(..., description="Breaker state (worst across its keys)")
+    failures: int = Field(0, description="Consecutive failure count")
+    cooldown_remaining_seconds: float = Field(0.0, description="Remaining cooldown while open")
+    cooldown_active: bool = Field(False, description="Whether routing currently skips this provider")
+
+
 class DataProviderCapability(BaseModel):
     """Visible capability metadata for one data provider."""
 
@@ -44,6 +53,14 @@ class DataProviderCapability(BaseModel):
     warnings: List[str] = Field(default_factory=list, description="Stable warning codes")
     last_error: Optional[str] = Field(None, description="Last known non-sensitive error summary")
     cooldown: Optional[bool] = Field(None, description="Whether the provider is currently in cooldown")
+    # DSA-04 additions (all optional -> old clients/summaries keep working)
+    health: Optional[ProviderBreakerHealth] = Field(
+        None, description="Live breaker evidence merged from realtime/chip/daily breakers"
+    )
+    upstreams: List[str] = Field(
+        default_factory=list, description="Shared upstream keys this provider depends on"
+    )
+
 
 
 class DataDatasetQuality(BaseModel):
@@ -69,6 +86,20 @@ class DataPriorityView(BaseModel):
     warnings: List[str] = Field(default_factory=list, description="Stable warning codes")
 
 
+class DataUpstreamView(BaseModel):
+    """DSA-04: shared-upstream grouping (多 SDK ≠ 独立容灾)."""
+
+    key: str
+    label: str = ""
+    providers: List[str] = Field(default_factory=list)
+    states: Dict[str, str] = Field(default_factory=dict)
+    shared_failure_active: bool = Field(
+        False, description="More than one provider on this upstream is open/unavailable"
+    )
+    degraded_providers: List[str] = Field(default_factory=list)
+    note: str = ""
+
+
 class DataCapabilityOverviewResponse(BaseModel):
     """Read-only data capability and dataset quality overview."""
 
@@ -77,3 +108,4 @@ class DataCapabilityOverviewResponse(BaseModel):
     datasets: List[DataDatasetQuality] = Field(default_factory=list)
     priorities: List[DataPriorityView] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
+    upstreams: List[DataUpstreamView] = Field(default_factory=list)

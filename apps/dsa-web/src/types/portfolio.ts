@@ -391,4 +391,5 @@ export interface PortfolioFutuStatusAccountItem {
 
 export interface PortfolioFutuStatusResponse {
   accounts: PortfolioFutuStatusAccountItem[];
+  lastSyncAt?: string | null;
 }

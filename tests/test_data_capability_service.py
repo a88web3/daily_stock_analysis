@@ -964,6 +964,9 @@ def test_data_capability_api_paths_return_valid_contract() -> None:
                 "warnings": [],
                 "last_error": None,
                 "cooldown": None,
+                # DSA-04 additive contract fields (defaults when no breaker evidence)
+                "health": None,
+                "upstreams": [],
             }
         ],
         "datasets": [
@@ -988,6 +991,7 @@ def test_data_capability_api_paths_return_valid_contract() -> None:
             }
         ],
         "warnings": [],
+        "upstreams": [],
     }
 
     class _Service:

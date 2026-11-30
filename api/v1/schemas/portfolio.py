@@ -339,3 +339,5 @@ class PortfolioFutuStatusAccountItem(BaseModel):
 
 class PortfolioFutuStatusResponse(BaseModel):
     accounts: List[PortfolioFutuStatusAccountItem] = Field(default_factory=list)
+    # 最近一次富途镜像落库时间（来自 ledger，OpenD 未登录时依然可显示）
+    last_sync_at: Optional[str] = None

@@ -1321,9 +1321,26 @@ const PortfolioPage: React.FC = () => {
   };
 
   const handleRefresh = async () => {
-    await Promise.all([loadAccounts(), loadSnapshotAndRisk(), loadEvents(), loadBrokers()]);
+    await Promise.all([loadAccounts(), loadSnapshotAndRisk(), loadEvents(), loadBrokers(), loadFutuSyncStamp()]);
     setPortfolioSignalsRefreshKey((current) => current + 1);
   };
+
+  // 读取“最近一次富途同步时间”（来自 ledger，OpenD 掉线也不影响展示）。
+  // 仅刷新时间戳，不触发拉取：富途实时持仓需要用户显式点「从富途同步」。
+  const loadFutuSyncStamp = useCallback(async () => {
+    try {
+      const status = await portfolioApi.getFutuStatus();
+      if (status?.lastSyncAt) {
+        setFutuLastSyncAt(status.lastSyncAt);
+      }
+    } catch {
+      // OpenD 未登录等场景：保持现有展示即可。
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadFutuSyncStamp();
+  }, [loadFutuSyncStamp]);
 
   const reloadSnapshotAndRiskForScope = useCallback(async (
     requestedViewKey: string,
@@ -1513,6 +1530,7 @@ const PortfolioPage: React.FC = () => {
                   type="button"
                   onClick={() => void handleRefresh()}
                   disabled={isLoading || fxRefreshing}
+                  title={text.refreshDataTitle}
                   className="btn-secondary text-sm flex-1"
                 >
                   {isLoading ? text.refreshing : text.refreshData}

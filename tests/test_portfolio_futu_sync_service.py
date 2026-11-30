@@ -6,7 +6,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -162,6 +162,40 @@ class PortfolioFutuSyncServiceTestCase(unittest.TestCase):
             )
         symbols = sorted(row.symbol for row in rows)
         self.assertEqual(symbols, ["SOXL", "TQQQ"])
+
+    def test_last_sync_at_reflects_mirrored_ledger_rows(self) -> None:
+        """last_sync_at reads the ledger (pure DB), so it survives restart and
+        shows even when OpenD is offline."""
+        svc = PortfolioFutuSyncService(portfolio_service=self.service)
+
+        # No sync yet -> None.
+        self.assertIsNone(svc.last_sync_at())
+
+        self._sync(_FakeTradeContext())
+
+        stamp = svc.last_sync_at()
+        self.assertIsNotNone(stamp)
+        # ISO-8601 parseable
+        datetime.fromisoformat(stamp)
+
+    def test_list_status_includes_last_sync_at(self) -> None:
+        """list_status must expose last_sync_at without needing OpenD to have run."""
+        svc = PortfolioFutuSyncService(portfolio_service=self.service)
+        accounts = [SimpleNamespace(acc_id=9001, security_firm="FUTUSECURITIES")]
+        with patch(
+            "src.brokers.futu.portfolio._load_futu_api", return_value=_fake_api(_FakeTradeContext())
+        ), patch(
+            "src.brokers.futu.portfolio._connection_settings",
+            return_value=("127.0.0.1", 11111),
+        ), patch(
+            "src.brokers.futu.portfolio._discover_real_accounts", return_value=accounts
+        ), patch(
+            "src.brokers.futu.portfolio._safe_close", lambda ctx: None
+        ):
+            status = svc.list_status()
+
+        self.assertIn("last_sync_at", status)
+        self.assertIn("accounts", status)
 
     def test_snapshot_derives_positions_after_sync(self) -> None:
         self._sync(_FakeTradeContext())

@@ -168,6 +168,60 @@ _PROVIDER_DEFINITION_MAP = {
     for definition in _PROVIDER_DEFINITIONS
 }
 
+
+# ---------------------------------------------------------------------------
+# DSA-04: upstream sharing + breaker-derived health evidence.
+#
+# "多个 SDK 不等于独立容灾": efinance / akshare(东财路由) / tushare(默认域名)
+# 都打到 Eastmoney 同一后端，同一上游故障会在多个 provider 行同时出现。这里把
+# 已知 fetcher 级熔断 key 映射回逻辑 provider，并声明真实上游域名，Data Center
+# 才能显示“共享故障视图 + 每源冷却/失败计数 + 备用源”。
+# ---------------------------------------------------------------------------
+
+_UPSTREAM_DEFINITIONS: Dict[str, Dict[str, str]] = {
+    "eastmoney": {
+        "label": "Eastmoney (push2/push2his)",
+        "providers": "efinance,akshare,tushare",
+        "note": "efinance 与 akshare 东财路由共享同一后端；tushare 仅在官方 token 下独立",
+    },
+    "sina": {
+        "label": "Sina Finance (hq.sinajs)",
+        "providers": "akshare",
+        "note": "akshare sina 实时/指数备选",
+    },
+    "tencent": {
+        "label": "Tencent (qt.gtimg / ifzq.gtimg)",
+        "providers": "tencent,akshare",
+        "note": "腾讯行情为 A 股实时优先与日 K 最终兜底",
+    },
+    "yahoo": {
+        "label": "Yahoo Finance (query1/query2)",
+        "providers": "yfinance",
+        "note": "美股/海外市场主链",
+    },
+    "futu_opend": {
+        "label": "Futu OpenD (本地 127.0.0.1:11111)",
+        "providers": "futu",
+        "note": "本机 OpenD 进程，非公网上游",
+    },
+}
+
+# fetcher 级熔断 key（实时行情 / 筹码）归属到逻辑 provider。
+# daily 熔断 key 本身就是 "daily_data:{market}:{FetcherName}"，动态解析。
+_REALTIME_BREAKER_KEYS: Dict[str, str] = {
+    "efinance": "efinance",
+    "efinance_index": "efinance",
+    "efinance_etf": "efinance",
+    "akshare_em": "akshare",
+    "akshare_sina": "akshare",
+    "akshare_tencent": "akshare",
+    "akshare_etf": "akshare",
+}
+_CHIP_BREAKER_KEYS: Dict[str, str] = {
+    "akshare_chip": "akshare",
+    "efinance_chip": "efinance",
+}
+
 _FETCHER_TO_PROVIDER = {
     definition.fetcher_name: definition.name
     for definition in _PROVIDER_DEFINITIONS
@@ -261,7 +315,35 @@ class DataCapabilityService:
             "datasets": datasets,
             "priorities": priorities,
             "warnings": warnings,
+            # DSA-04: 共享上游视图（同一东财后端故障会同时打倒多 provider）
+            "upstreams": self._build_upstream_view(providers),
         }
+
+    @staticmethod
+    def _build_upstream_view(providers: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        view: List[Dict[str, Any]] = []
+        for key, spec in _UPSTREAM_DEFINITIONS.items():
+            members = [p.strip() for p in spec["providers"].split(",")]
+            rows = [item for item in providers if item["name"] in members]
+            states = {
+                item["name"]: (item.get("health") or {}).get("state") or item["status"]
+                for item in rows
+            }
+            open_names = sorted(
+                name for name, state in states.items() if state in {"open", "unavailable"}
+            )
+            view.append(
+                {
+                    "key": key,
+                    "label": spec["label"],
+                    "providers": members,
+                    "states": states,
+                    "shared_failure_active": len(open_names) > 1,
+                    "degraded_providers": open_names,
+                    "note": spec["note"],
+                }
+            )
+        return view
 
     def _fetchers_snapshot(self) -> List[Any]:
         manager = self.fetcher_manager
@@ -285,6 +367,7 @@ class DataCapabilityService:
 
     def _build_provider_capabilities(self, fetchers: Sequence[Any]) -> List[Dict[str, Any]]:
         fetcher_map = {str(getattr(fetcher, "name", "")): fetcher for fetcher in fetchers}
+        provider_health = self._collect_breaker_health(fetchers)
         providers: List[Dict[str, Any]] = []
 
         for definition in _PROVIDER_DEFINITIONS:
@@ -305,6 +388,18 @@ class DataCapabilityService:
                 elif status == "unknown":
                     warnings.append("runtime_probe_not_performed")
 
+            health = provider_health.get(definition.name) or {}
+            if health.get("cooldown_active"):
+                # 真实运行证据优先于“探测未执行”：熔断打开本身就是探测结果。
+                if status == "unknown":
+                    warnings.remove("runtime_probe_not_performed")
+                    status = "unavailable"
+                warnings.append(
+                    "breaker_open_cooldown_%ss" % health.get("cooldown_remaining_seconds")
+                )
+            elif health.get("failures"):
+                warnings.append("consecutive_failures_%s" % health.get("failures"))
+
             providers.append(
                 {
                     "name": definition.name,
@@ -321,11 +416,98 @@ class DataCapabilityService:
                     },
                     "warnings": warnings,
                     "last_error": self._safe_last_error(fetcher),
-                    "cooldown": None,
+                    "cooldown": bool(health.get("cooldown_active")) or None,
+                    "health": health or None,
+                    "upstreams": sorted(self._provider_upstreams(definition.name)),
                 }
             )
 
         return providers
+
+    def _provider_upstreams(self, provider_name: str) -> List[str]:
+        return [
+            key
+            for key, spec in _UPSTREAM_DEFINITIONS.items()
+            if provider_name in [p.strip() for p in spec["providers"].split(",")]
+        ]
+
+    @staticmethod
+    def _collect_breaker_health(fetchers: Sequence[Any]) -> Dict[str, Dict[str, Any]]:
+        """Merge the three live CircuitBreakers into per-provider evidence.
+
+        Fail-open: any breaker import/read problem simply yields no extra
+        evidence (the matrix keeps its previous semantics).
+
+        Key shapes:
+        - realtime breaker: 'efinance' / 'akshare_em' / ...  -> _REALTIME_BREAKER_KEYS
+        - chip breaker:     'akshare_chip' / ...            -> _CHIP_BREAKER_KEYS
+        - daily breaker:    'daily_data:{market}:{FetcherName}' (parsed here)
+        """
+        merged: Dict[str, Dict[str, Any]] = {}
+        rank = {"open": 2, "half_open": 1, "closed": 0}
+
+        def add(provider: str, entry: Dict[str, Any]) -> None:
+            current = merged.get(provider)
+            if current is None:
+                merged[provider] = dict(entry)
+                return
+            if rank.get(entry.get("state", "closed"), 0) >= rank.get(
+                current.get("state", "closed"), 0
+            ):
+                current["state"] = entry["state"]
+                current["cooldown_active"] = bool(entry["cooldown_active"])
+                current["cooldown_remaining_seconds"] = max(
+                    current.get("cooldown_remaining_seconds", 0.0),
+                    entry.get("cooldown_remaining_seconds", 0.0),
+                )
+            current["failures"] = max(
+                current.get("failures", 0), entry.get("failures", 0)
+            )
+
+        def merge_snapshot(snap: Dict[str, Dict[str, Any]], key_map: Dict[str, str]) -> None:
+            for key, entry in snap.items():
+                if key in key_map:
+                    provider = key_map[key]
+                elif key.startswith("daily_data:"):
+                    parts = key.split(":", 2)
+                    if len(parts) != 3:
+                        continue
+                    provider = _FETCHER_TO_PROVIDER.get(parts[2])
+                else:
+                    continue
+                if not provider:
+                    continue
+                add(
+                    provider,
+                    {
+                        "state": entry.get("state", "closed"),
+                        "failures": int(entry.get("failures", 0)),
+                        "cooldown_remaining_seconds": float(
+                            entry.get("cooldown_remaining_seconds", 0.0)
+                        ),
+                        "cooldown_active": entry.get("state") == "open",
+                    },
+                )
+
+        try:
+            from data_provider.realtime_types import (
+                get_chip_circuit_breaker,
+                get_realtime_circuit_breaker,
+            )
+
+            merge_snapshot(get_realtime_circuit_breaker().snapshot(), _REALTIME_BREAKER_KEYS)
+            merge_snapshot(get_chip_circuit_breaker().snapshot(), _CHIP_BREAKER_KEYS)
+        except Exception as exc:  # noqa: BLE001 - diagnostics must fail open.
+            logger.debug("Failed to read realtime/chip breakers: %s", exc)
+
+        try:
+            from data_provider.base import DataFetcherManager
+
+            merge_snapshot(DataFetcherManager._daily_source_health.snapshot(), {})
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Failed to read daily source health breaker: %s", exc)
+
+        return merged
 
     @staticmethod
     def _provider_runtime_status(fetcher: Any) -> str:

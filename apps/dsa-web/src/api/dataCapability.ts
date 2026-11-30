@@ -3,6 +3,8 @@ import type {
   DataDatasetQuality,
   DataPriorityView,
   DataProviderCapability,
+  DataUpstreamView,
+  ProviderBreakerHealth,
 } from '../types/dataCapability';
 import apiClient from './index';
 
@@ -12,9 +14,34 @@ type RawOverview = {
   datasets: Array<Record<string, unknown>>;
   priorities: Array<Record<string, unknown>>;
   warnings: string[];
+  upstreams?: Array<Record<string, unknown>>;
 };
 
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.map(String) : []);
+
+function mapHealth(raw: unknown): ProviderBreakerHealth | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const value = raw as Record<string, unknown>;
+  return {
+    state: String(value.state ?? 'closed'),
+    failures: Number(value.failures ?? 0),
+    cooldownRemainingSeconds: Number(value.cooldown_remaining_seconds ?? 0),
+    cooldownActive: Boolean(value.cooldown_active),
+  };
+}
+
+function mapUpstream(raw: Record<string, unknown>): DataUpstreamView {
+  const states = (raw.states as Record<string, string> | undefined) ?? {};
+  return {
+    key: String(raw.key ?? ''),
+    label: String(raw.label ?? ''),
+    providers: strings(raw.providers),
+    states,
+    sharedFailureActive: Boolean(raw.shared_failure_active),
+    degradedProviders: strings(raw.degraded_providers),
+    note: String(raw.note ?? ''),
+  };
+}
 
 function mapProvider(raw: Record<string, unknown>): DataProviderCapability {
   return {
@@ -30,6 +57,8 @@ function mapProvider(raw: Record<string, unknown>): DataProviderCapability {
     warnings: strings(raw.warnings),
     lastError: raw.last_error == null ? null : String(raw.last_error),
     cooldown: raw.cooldown == null ? null : Boolean(raw.cooldown),
+    health: mapHealth(raw.health),
+    upstreams: strings(raw.upstreams),
   };
 }
 
@@ -65,6 +94,7 @@ export const dataCapabilityApi = {
       datasets: response.data.datasets.map(mapDataset),
       priorities: response.data.priorities.map(mapPriority),
       warnings: response.data.warnings,
+      upstreams: (response.data.upstreams ?? []).map(mapUpstream),
     };
   },
 };

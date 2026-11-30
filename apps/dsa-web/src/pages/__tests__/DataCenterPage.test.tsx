@@ -29,6 +29,13 @@ const overview = {
       warnings: ['runtime_probe_unknown'],
       lastError: null,
       cooldown: false,
+      health: {
+        state: 'open',
+        failures: 3,
+        cooldownRemainingSeconds: 212.4,
+        cooldownActive: true,
+      },
+      upstreams: ['eastmoney', 'sina'],
     },
   ],
   datasets: [
@@ -92,6 +99,26 @@ const overview = {
     { scenario: 'cn.quote', providers: ['tencent', 'akshare'], source: 'runtime', warnings: [] },
   ],
   warnings: ['screening_health_unknown'],
+  upstreams: [
+    {
+      key: 'eastmoney',
+      label: 'Eastmoney (push2/push2his)',
+      providers: ['efinance', 'akshare', 'tushare'],
+      states: { efinance: 'open', akshare: 'open', tushare: 'unconfigured' },
+      sharedFailureActive: true,
+      degradedProviders: ['akshare', 'efinance'],
+      note: 'efinance 与 akshare 东财路由共享同一后端',
+    },
+    {
+      key: 'yahoo',
+      label: 'Yahoo Finance (query1/query2)',
+      providers: ['yfinance'],
+      states: { yfinance: 'ok' },
+      sharedFailureActive: false,
+      degradedProviders: [],
+      note: '美股/海外市场主链',
+    },
+  ],
 };
 
 function LanguageSwitch() {
@@ -127,6 +154,24 @@ describe('DataCenterPage', () => {
     expect(screen.getAllByText('screening_health_unknown', { exact: false })).toHaveLength(2);
     expect(screen.getByText('tencent → akshare')).toBeInTheDocument();
     expect(screen.queryByText(/API[_ ]?KEY/i)).not.toBeInTheDocument();
+  });
+
+  it('renders breaker health evidence and the shared upstream view (DSA-04)', async () => {
+    render(<MemoryRouter><DataCenterPage /></MemoryRouter>);
+    await waitFor(() => expect(screen.getByText('AkShare')).toBeInTheDocument());
+
+    // provider card: breaker state + consecutive failures + ceil'ed cooldown
+    expect(document.body.textContent).toContain('熔断: open');
+    expect(document.body.textContent).toContain('连续失败 x3');
+    expect(document.body.textContent).toContain('冷却剩余 213s');
+    expect(document.body.textContent).toContain('上游: eastmoney, sina');
+
+    // shared upstream card flags the correlated eastmoney outage
+    expect(screen.getByText('共享故障')).toBeInTheDocument();
+    expect(screen.getByText('Eastmoney (push2/push2his)')).toBeInTheDocument();
+    expect(document.body.textContent).toContain('受影响源: akshare, efinance');
+    // an independent upstream renders without the danger badge
+    expect(screen.getByText('Yahoo Finance (query1/query2)')).toBeInTheDocument();
   });
 
   it('keeps cold-start quality unknown instead of presenting it as healthy', async () => {

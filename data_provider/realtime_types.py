@@ -435,6 +435,32 @@ class CircuitBreaker:
         """获取所有数据源状态"""
         with self._lock:
             return {source: info['state'] for source, info in self._states.items()}
+
+    def snapshot(self) -> Dict[str, Dict[str, Any]]:
+        """DSA-04: 只读健康快照（状态/连续失败数/剩余冷却秒）。
+
+        不触发 OPEN->HALF_OPEN 状态迁移（与 is_available 不同），专供
+        Data Center 能力矩阵展示冷却与探测证据；时间基准与 record_* 一致
+        使用 time.time()。
+        """
+        with self._lock:
+            current_time = time.time()
+            result: Dict[str, Dict[str, Any]] = {}
+            for source, info in self._states.items():
+                state = str(info.get('state', self.CLOSED))
+                last_failure = float(info.get('last_failure_time') or 0.0)
+                remaining = 0.0
+                if state in {self.OPEN, self.HALF_OPEN} and last_failure > 0:
+                    remaining = max(
+                        0.0, self.cooldown_seconds - (current_time - last_failure)
+                    )
+                result[source] = {
+                    "state": state,
+                    "failures": int(info.get('failures') or 0),
+                    "cooldown_remaining_seconds": round(remaining, 1),
+                    "cooldown_active": state == self.OPEN,
+                }
+            return result
     
     def reset(self, source: Optional[str] = None) -> None:
         """重置熔断器状态"""

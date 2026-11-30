@@ -8302,6 +8302,13 @@
             },
             "type": "array",
             "title": "Warnings"
+          },
+          "upstreams": {
+            "items": {
+              "$ref": "#/components/schemas/DataUpstreamView"
+            },
+            "type": "array",
+            "title": "Upstreams"
           }
         },
         "type": "object",
@@ -8560,6 +8567,25 @@
             ],
             "title": "Cooldown",
             "description": "Whether the provider is currently in cooldown"
+          },
+          "health": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProviderBreakerHealth"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Live breaker evidence merged from realtime/chip/daily breakers"
+          },
+          "upstreams": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Upstreams",
+            "description": "Shared upstream keys this provider depends on"
           }
         },
         "type": "object",
@@ -9277,6 +9303,95 @@
         ],
         "title": "DecisionSignalReviewMemory",
         "description": "Read-only, low-sensitivity review summary of DecisionSignal outcomes for one stock.\n\nAggregated server-side from signal-level outcomes/feedback.  Raw evidence,\nprompt text, diagnostics, and holdings are intentionally excluded; the\npayload is observational context only and must not be used as a trading\nsignal."
+      },
+      "ProviderBreakerHealth": {
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "closed",
+              "open",
+              "half_open"
+            ],
+            "title": "State",
+            "description": "Breaker state (worst across its keys)"
+          },
+          "failures": {
+            "type": "integer",
+            "title": "Failures",
+            "description": "Consecutive failure count",
+            "default": 0
+          },
+          "cooldown_remaining_seconds": {
+            "type": "number",
+            "title": "Cooldown Remaining Seconds",
+            "description": "Remaining cooldown while open",
+            "default": 0.0
+          },
+          "cooldown_active": {
+            "type": "boolean",
+            "title": "Cooldown Active",
+            "description": "Whether routing currently skips this provider",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "state"
+        ],
+        "title": "ProviderBreakerHealth",
+        "description": "DSA-04: live circuit-breaker evidence for one provider."
+      },
+      "DataUpstreamView": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "title": "Key"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label",
+            "default": ""
+          },
+          "providers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Providers"
+          },
+          "states": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "States"
+          },
+          "shared_failure_active": {
+            "type": "boolean",
+            "title": "Shared Failure Active",
+            "description": "More than one provider on this upstream is open/unavailable",
+            "default": false
+          },
+          "degraded_providers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Degraded Providers"
+          },
+          "note": {
+            "type": "string",
+            "title": "Note",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "key"
+        ],
+        "title": "DataUpstreamView",
+        "description": "DSA-04: shared-upstream grouping (多 SDK ≠ 独立容灾)."
       }
     },
     "securitySchemes": {

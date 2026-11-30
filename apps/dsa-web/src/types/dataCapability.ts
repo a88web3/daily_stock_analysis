@@ -9,6 +9,13 @@ export type DatasetQualityStatus =
   | 'unknown'
   | 'stale';
 
+export type ProviderBreakerHealth = {
+  state: 'closed' | 'open' | 'half_open' | string;
+  failures: number;
+  cooldownRemainingSeconds: number;
+  cooldownActive: boolean;
+};
+
 export type DataProviderCapability = {
   name: string;
   label: string;
@@ -22,6 +29,8 @@ export type DataProviderCapability = {
   warnings: string[];
   lastError?: string | null;
   cooldown?: boolean | null;
+  health?: ProviderBreakerHealth | null;
+  upstreams?: string[];
 };
 
 export type DataDatasetQuality = {
@@ -43,10 +52,21 @@ export type DataPriorityView = {
   warnings: string[];
 };
 
+export type DataUpstreamView = {
+  key: string;
+  label: string;
+  providers: string[];
+  states: Record<string, string>;
+  sharedFailureActive: boolean;
+  degradedProviders: string[];
+  note: string;
+};
+
 export type DataCapabilityOverview = {
   asOf: string;
   providers: DataProviderCapability[];
   datasets: DataDatasetQuality[];
   priorities: DataPriorityView[];
   warnings: string[];
+  upstreams: DataUpstreamView[];
 };

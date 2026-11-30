@@ -174,6 +174,27 @@ class PortfolioFutuSyncService:
             "fx": fx_note,
         }
 
+    def last_sync_at(self) -> Optional[str]:
+        """DSA-05 follow-up: 最近一次富途镜像落库时间（纯 DB，OpenD 掉线也可用）。
+
+        以 ``futu:sync:*`` 标记流水的最大 created_at 为准；从未同步过返回 None。
+        """
+        from sqlalchemy import func, select
+
+        from src.repositories.portfolio_repo import PortfolioTrade
+
+        try:
+            with self.repo.db.get_session() as session:
+                value = session.execute(
+                    select(func.max(PortfolioTrade.created_at)).where(
+                        PortfolioTrade.note.in_((TRADE_NOTE, CASH_NOTE_IN, CASH_NOTE_OUT))
+                    )
+                ).scalar()
+            return value.isoformat() if value else None
+        except Exception as exc:  # noqa: BLE001 - status must stay fail-open.
+            logger.debug("Futu last-sync lookup failed (fail-open): %s", exc)
+            return None
+
     def list_status(self) -> Dict[str, Any]:
         """Read-only view: Futu REAL accounts with open-position counts."""
         from src.brokers.futu.portfolio import (
@@ -201,7 +222,7 @@ class PortfolioFutuSyncService:
                 "included_count": sum(1 for p in raw["positions"] if p["qty"] != 0 and not self._skip_reason(p)[0]),
                 "skipped_count": sum(1 for p in raw["positions"] if p["qty"] != 0 and self._skip_reason(p)[0]),
             })
-        return {"accounts": items}
+        return {"accounts": items, "last_sync_at": self.last_sync_at()}
 
     # ----------------------------------------------------------------- helpers
 

@@ -151,12 +151,50 @@ const DataCenterPage: React.FC = () => {
                   <div className="mt-3 text-xs leading-5 text-secondary-text">
                     <div>{t('dataCenter.markets')}: {provider.markets.join(', ') || '--'}</div>
                     <div>{t('dataCenter.datasets')}: {formatDatasetMarkets(provider.datasetMarkets) || '--'}</div>
+                    {provider.health ? (
+                      <div>
+                        {t('dataCenter.breaker')}: {provider.health.state}
+                        {provider.health.failures > 0 ? ` · ${t('dataCenter.failures')} x${provider.health.failures}` : ''}
+                        {provider.health.cooldownActive
+                          ? ` · ${t('dataCenter.cooldownLeft')} ${Math.ceil(provider.health.cooldownRemainingSeconds)}s`
+                          : ''}
+                      </div>
+                    ) : null}
+                    {provider.upstreams && provider.upstreams.length > 0 ? (
+                      <div>{t('dataCenter.upstreams')}: {provider.upstreams.join(', ')}</div>
+                    ) : null}
                   </div>
                   {provider.warnings.length > 0 ? <div className="mt-2 text-xs text-warning">{provider.warnings.join(' · ')}</div> : null}
                 </div>
               ))}
             </div>
           </Card>
+
+          {overview.upstreams && overview.upstreams.length > 0 ? (
+            <Card title={t('dataCenter.upstreamTitle')} subtitle={t('dataCenter.upstreamSubtitle')} variant="bordered" padding="md">
+              <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+                {overview.upstreams.map((upstream) => (
+                  <div key={upstream.key} className="rounded-xl border border-border/70 bg-surface/60 p-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="truncate font-semibold text-foreground">{upstream.label || upstream.key}</div>
+                        <div className="mt-1 font-mono text-xs text-muted-text">{upstream.providers.join(' + ')}</div>
+                      </div>
+                      <Badge variant={upstream.sharedFailureActive ? 'danger' : 'success'}>
+                        {upstream.sharedFailureActive ? t('dataCenter.upstreamSharedFailure') : t('dataCenter.upstreamIndependent')}
+                      </Badge>
+                    </div>
+                    <div className="mt-3 text-xs leading-5 text-secondary-text">
+                      {upstream.degradedProviders.length > 0 ? (
+                        <div className="text-warning">{t('dataCenter.degraded')}: {upstream.degradedProviders.join(', ')}</div>
+                      ) : null}
+                      {upstream.note ? <div className="text-muted-text">{upstream.note}</div> : null}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Card>
+          ) : null}
 
           <Card title={t('dataCenter.datasetQuality')} subtitle="Quality" variant="bordered" padding="md">
             {overview.datasets.length === 0 ? (

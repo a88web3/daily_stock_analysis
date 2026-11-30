@@ -41,9 +41,8 @@
 
 ## 4. P1：速度与数据源稳定性
 
-> 2026-11-28 施工记录：DSA-09、DSA-20 COMPLETED，已移出活跃清单；验收证据见 §7。
+> 2026-11-28 施工记录：DSA-09、DSA-20、DSA-04 COMPLETED，已移出活跃清单；验收证据见 §7 及下方。
 
-- [ ] **DSA-04 | READY | 数据源健康矩阵与排序**（依赖 17、18）：逐项验证上表，A 股 300750/002594、港股、美股 SPY/TQQQ、指数各选代表样本；现有 Data Center/DataCapabilityService 显示实际 endpoint、时间、耗时、错误类型、冷却及备用来源。同一上游（东财）共享故障视图，多个 SDK 不等于独立容灾。验收：启用源均有能力级证据，持续失败自动冷却，恢复有限探测，全失败明确降级。
 - [ ] **DSA-05 | READY | 模型输出与路由预算**：已有 `LLM_REQUEST_TIMEOUT_SECONDS` 但仍发生 invalid_json 和 117s fallback。核验普通报告与 Agent 的实际模型、参数、JSON schema、输出截断和累计重试预算，优先经基准验证的模型，不擅自走付费路由。验收：无效 JSON/超时分类清楚、有限回退、缺字段不补造；显示实际模型及耗时。
 - [ ] **DSA-21 | READY | Agent Token 和重复工具**：针对 31–40 万累计 token 实测样本审查 `src/agent/runner.py:452–571`、chat_context 压缩保护与工具输出；同一 SPY 日线曾同秒重复获取。复用请求级缓存、事实摘要、输出预算，合理选择策略，普通分析优先轻量管线。验收：同样本对比步数、输入/输出/cache token、耗时、报告质量；目标累计 token 降低至少 50%，不牺牲关键事实。
 - [ ] **DSA-08 | READY | 新闻和能力缺失**：Telegram 已成功，移除旧未配置通知问题；保留新闻、宏观、海外基本面、筹码、名称覆盖评估。验收：无新闻、有新闻、过期新闻、不可用能力区分，失败不阻塞分析，权限可诊断。
@@ -240,3 +239,23 @@
 - `pytest tests -m "not network"` → **9412 passed / 37 failed / 5 skipped**（7m07s）。
 - 与原始基线 `28d13dd`（worktree 同环境）失败集合逐项 diff：**新增 0 / 消除 0**；34 个失败用例全部为基线既有环境问题（真实 `.env` 通道配置污染用例假设，归 DSA-01）。
 - Git：`1748452..1bfe2cb` 共 10 个提交已推送 origin/main（DSA-19/17/18+12/09/20/24/23/22/12-followup/25），工作树干净。
+
+**DSA-04 数据源健康矩阵与排序 — COMPLETED（2026-11-30）**
+
+- 复用既有三套 CircuitBreaker（daily/realtime/chip），未新建健康体系：`realtime_types.CircuitBreaker` 新增只读 `snapshot()`（state/failures/cooldown_remaining_seconds/cooldown_active，不触发 OPEN->HALF_OPEN 迁移）。
+- `data_capability_service`：provider 行注入 `health`（多 key 合并 worst-wins）与 `upstreams`；熔断打开本身就是运行证据，覆盖 `runtime_probe_not_performed` 的 unknown -> unavailable；`get_overview` 新增 `upstreams` 共享故障视图（eastmoney=efinance+akshare+tushare，落实"多个 SDK 不等于独立容灾"）。
+- `api/v1/schemas/data_capability.py` 与静态 `docs/architecture/api_spec.json` 同步扩展（保序局部更新，避免全文件重排）；前端 `dataCapability` 类型/API 映射/DataCenterPage 渲染熔断证据行与共享上游卡片（含双语 i18n）。
+- 真实运行证据（§日志）：`daily_data:cn:EfinanceFetcher` 10:33 连续失败熔断 -> 18:26 冷却完成进入半开 -> 半开失败再熔 -> 21:42 再冷却，「持续失败自动冷却、恢复有限探测」在生产中已按设计工作，此前只是不可见；本轮使其在数据中心可见。
+- 测试：`tests/test_data_source_health_matrix.py` 12 passed（snapshot 状态机/只读性/hermetic 隔离、worst-wins 合并、unknown->unavailable 覆盖、fail-open、共享上游聚合与单源故障不误报）；能力+契约回归 80 passed；`-k "circuit or breaker or data_capability or data_source or realtime or screening_snapshot"` 236 passed；前端 DataCenterPage 测试 5 passed（新增熔断证据与共享上游渲染断言）、api 测试 170 passed、tsc 干净、bundle 已重建。
+- 重载验收：`GET /data/overview` 真实返回 upstreams 5 组 + 每源 health（efinance/akshare upstreams=['eastmoney',...]，futu 无网络熔断 health=None 正确）。
+
+**持仓「刷新数据」与「从富途同步」混淆 — COMPLETED（2026-11-30，用户报障）**
+
+- 用户现象：「点刷新数据，富途持仓没更新」。排查结论（证据链）：
+  1. `handleRefresh`（PortfolioPage.tsx:1323）只发 4 个本地 GET（accounts/snapshot/risk/events/brokers），**设计上不触发** `POST /futu/sync`；当天访问日志证实用户从未发起过 sync 请求（唯一一次 10:20:31 是诊断时手动触发）。
+  2. 真正拉富途的是「从富途同步」按钮；且它在「全部账户」视图下被禁用（写范围保护），提示仅在悬停 title 中，几乎不可发现——这是用户"点了没反应/没同步"的直接原因。
+  3. 同步链路本身健康：实测 sync 成功，SOXX 6->10 股真实仓位变化被准确镜像，现金回写（total_cash 1530.67 / equity 31147.94），OpenD 会话为即用即关（lsof ESTABLISHED=0 属正常）。
+- 改进（不改变既有语义）：
+  - 后端：`PortfolioFutuSyncService.last_sync_at()` 从 ledger `futu:sync:*` 流水取最大 created_at（纯 DB，OpenD 掉线也可显示，fail-open）；`list_status()` 响应带 `last_sync_at`；`PortfolioFutuStatusResponse` 新增该字段。
+  - 前端：持仓页加载与「刷新数据」时调用 `getFutuStatus` 回填「最近同步」时间戳（原本仅内存态、点同步后才显示、刷新页面即丢）；「刷新数据」按钮新增 title 明确职责边界（本地重读 vs 富途拉取），中英双语。
+- 测试：`test_portfolio_futu_sync_service.py` 9 passed（新增 last_sync_at 空->有、list_status 字段存在）；futu 持仓族 34 passed；api schema 29 passed；前端 tsc 干净、vitest 170 passed；重载后 `/futu/status` 实测返回 last_sync_at=2026-11-30T10:20:31。
