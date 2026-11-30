@@ -610,6 +610,69 @@ class TestAnalyzerGenerateText:
 
         assert called == ["openai/primary-model", "openai/fallback-model"], called
 
+    def test_call_litellm_impl_invalid_timeout_string_falls_back_to_passthrough(self):
+        """L-1: 非数值 timeout 字符串不得中断整条链，应回到改动前的透传行为。
+
+        旧实现里 `float(requested_timeout)` 在循环内首次迭代即抛 ValueError，
+        fallback 链在尝试任何模型前就中断。修复后非法值等价于「未配置 timeout」：
+        不设链上限，原始值透传给 LiteLLM，两模型都尝试。
+        """
+        from src.analyzer import _AllModelsFailedError
+
+        analyzer = self._make_analyzer()
+        analyzer._config_override.litellm_model = "openai/primary-model"
+        analyzer._config_override.litellm_fallback_models = ["openai/fallback-model"]
+        analyzer._config_override.llm_model_list = []
+
+        seen = []
+
+        def fake_dispatch(model, call_kwargs, **kwargs):
+            seen.append((model, call_kwargs.get("timeout")))
+            raise RuntimeError("transport error")
+
+        with patch.object(analyzer, "_dispatch_litellm_completion", side_effect=fake_dispatch):
+            with pytest.raises(_AllModelsFailedError):
+                analyzer._call_litellm_impl(
+                    "写一份复盘",
+                    {"max_tokens": 128, "temperature": 0.7, "timeout": "not-a-number"},
+                )
+
+        assert [model for model, _ in seen] == ["openai/primary-model", "openai/fallback-model"], seen
+        # Raw value is passed straight through to LiteLLM (legacy semantics).
+        assert all(t == "not-a-number" for _, t in seen), seen
+
+    def test_call_litellm_impl_numeric_string_timeout_enforces_chain_cap(self):
+        """L-1: 数值字符串 timeout（如 env 读入的 "30"）仍要正常启用累计预算。"""
+        from src.analyzer import _AllModelsFailedError
+
+        analyzer = self._make_analyzer()
+        analyzer._config_override.litellm_model = "openai/primary-model"
+        analyzer._config_override.litellm_fallback_models = ["openai/fallback-model"]
+        analyzer._config_override.llm_model_list = []
+
+        called = []
+
+        def fake_dispatch(model, call_kwargs, **kwargs):
+            called.append(model)
+            raise RuntimeError("transport error")
+
+        clock = {"t": 0.0}
+
+        def consuming_dispatch(model, call_kwargs, **kwargs):
+            # timeout="30" 解析为 30s；每个模型消耗 35s -> 首模型后耗尽
+            clock["t"] += 35.0
+            return fake_dispatch(model, call_kwargs, **kwargs)
+
+        with patch.object(analyzer, "_dispatch_litellm_completion", side_effect=consuming_dispatch), \
+             patch("src.analyzer.time.monotonic", side_effect=lambda: clock["t"]):
+            with pytest.raises(_AllModelsFailedError):
+                analyzer._call_litellm_impl(
+                    "写一份复盘",
+                    {"max_tokens": 128, "temperature": 0.7, "timeout": "30"},
+                )
+
+        assert called == ["openai/primary-model"], called
+
     def test_call_litellm_impl_tracks_last_model_when_all_attempts_fail(self):
         from src.analyzer import _AllModelsFailedError
 

@@ -3980,13 +3980,25 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         # mirroring the Agent path (llm_adapter). Without it, N configured models
         # each receive a fresh `timeout`, so a slow local primary + fallbacks can
         # add up to N*timeout and blow the per-stock budget while still "succeeding"
-        # on a later model. Unset timeout => no chain cap (upstream pass-through).
+        # on a later model. Unset/invalid timeout => no chain cap (pass-through).
+        #
+        # L-1: parse the timeout once, *outside* the loop. A non-numeric value
+        # keeps the legacy behavior (hand the raw value straight to LiteLLM, no
+        # chain cap) instead of raising before the first fallback attempt.
+        chain_timeout_seconds: Optional[float] = None
+        if requested_timeout not in (None, ""):
+            try:
+                _parsed_timeout = float(requested_timeout)
+            except (TypeError, ValueError):
+                _parsed_timeout = None
+            if _parsed_timeout is not None and _parsed_timeout > 0:
+                chain_timeout_seconds = _parsed_timeout
         chain_started_at = time.monotonic()
         for model in models_to_try:
             raise_if_stock_cancelled()
             effective_timeout = requested_timeout
-            if requested_timeout not in (None, "") and float(requested_timeout) > 0:
-                remaining = float(requested_timeout) - (time.monotonic() - chain_started_at)
+            if chain_timeout_seconds is not None:
+                remaining = chain_timeout_seconds - (time.monotonic() - chain_started_at)
                 if remaining <= 0:
                     last_error = TimeoutError(
                         "LLM chain budget exhausted before trying model "
