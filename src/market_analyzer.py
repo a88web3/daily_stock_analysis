@@ -748,10 +748,11 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 trade_date = datetime.strptime(trade_date_iso, '%Y-%m-%d').date()
             except (TypeError, ValueError):
                 trade_date = None
-            timeout = float(
-                getattr(self.config, "us_market_review_fetch_timeout_seconds", 15.0) or 15.0
-            )
-            fetcher = UsMarketReviewFetcher(timeout_seconds=timeout)
+            # M-2: the budget is an internal constant of the fetcher module
+            # (single source of truth). It is intentionally NOT read from an
+            # unregistered Config attribute — production Config has no such
+            # field, so a getattr default would silently diverge from tests.
+            fetcher = UsMarketReviewFetcher()
             self._us_review_data = fetcher.fetch(trade_date)
             logger.info(
                 "[Market] %s action=collect_us_data status=success ok=%d missing=%d trade_date=%s",

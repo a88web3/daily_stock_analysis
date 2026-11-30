@@ -110,18 +110,26 @@ def test_us_region_without_data_emits_empty():
 
 
 def test_collect_us_review_data_uses_effective_trading_date(monkeypatch):
-    """美股 overview 用 get_effective_trading_date('us') 锚定交易日。"""
+    """美股 overview 用 get_effective_trading_date('us') 锚定交易日。
+
+    M-2: 采集预算来自 fetcher 模块的内部常量（默认值），不再从不存在的
+    Config 属性 getattr 读取——生产 Config 没有该字段，旧写法会让测试
+    （MagicMock 可造任意属性）与生产语义分叉。
+    """
+    from data_provider.us_market_review_fetcher import US_REVIEW_FETCH_TIMEOUT_SECONDS
+
     analyzer = MarketAnalyzer.__new__(MarketAnalyzer)
     analyzer.region = "us"
     analyzer._us_review_data = None
     analyzer.config = MagicMock()
-    analyzer.config.us_market_review_fetch_timeout_seconds = 15.0
+    # 故意**不**设置 us_market_review_fetch_timeout_seconds：若实现仍读它，
+    # MagicMock 会返回 Mock 对象导致 float() 异常 -> fail-open -> 断言失败。
 
     fake_data = _make_us_data()
     captured = {}
 
     class FakeFetcher:
-        def __init__(self, *, timeout_seconds=15.0):
+        def __init__(self, *, timeout_seconds=US_REVIEW_FETCH_TIMEOUT_SECONDS):
             captured["timeout"] = timeout_seconds
 
         def fetch(self, trade_date):
@@ -135,6 +143,7 @@ def test_collect_us_review_data_uses_effective_trading_date(monkeypatch):
 
     assert analyzer._us_review_data is fake_data
     assert captured["trade_date"] == date(2026, 11, 27)
+    assert captured["timeout"] == US_REVIEW_FETCH_TIMEOUT_SECONDS
 
 
 def test_collect_us_review_data_fail_open_on_exception():
