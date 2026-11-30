@@ -3976,8 +3976,25 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         last_usage: Dict[str, Any] = {}
         effective_system_prompt = system_prompt or self.TEXT_SYSTEM_PROMPT
         router_model_names = set(get_configured_llm_models(config.llm_model_list))
+        # DSA-05: give the whole fallback chain one cumulative wall-clock budget,
+        # mirroring the Agent path (llm_adapter). Without it, N configured models
+        # each receive a fresh `timeout`, so a slow local primary + fallbacks can
+        # add up to N*timeout and blow the per-stock budget while still "succeeding"
+        # on a later model. Unset timeout => no chain cap (upstream pass-through).
+        chain_started_at = time.monotonic()
         for model in models_to_try:
             raise_if_stock_cancelled()
+            effective_timeout = requested_timeout
+            if requested_timeout not in (None, "") and float(requested_timeout) > 0:
+                remaining = float(requested_timeout) - (time.monotonic() - chain_started_at)
+                if remaining <= 0:
+                    last_error = TimeoutError(
+                        "LLM chain budget exhausted before trying model "
+                        f"{model} ({requested_timeout}s total)"
+                    )
+                    logger.warning("[LiteLLM] %s", last_error)
+                    break
+                effective_timeout = remaining
             last_model = model
             origins = route_deployment_origins(config.llm_model_list, model)
             model_stream = bool(stream and not origins.has_hermes)
@@ -4025,8 +4042,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     ],
                     "max_tokens": max_tokens,
                 }
-                if requested_timeout not in (None, ""):
-                    call_kwargs["timeout"] = requested_timeout
+                if effective_timeout not in (None, ""):
+                    call_kwargs["timeout"] = effective_timeout
                 uses_router = (
                     (use_channel_router and self._router and model in router_model_names)
                     or (self._router and model == config.litellm_model and not use_channel_router)
@@ -4063,8 +4080,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 )
                 hint_result = apply_prompt_cache_hints(call_kwargs, route_context, config)
                 call_kwargs = hint_result.call_kwargs
-                if requested_timeout not in (None, ""):
-                    call_kwargs["timeout"] = requested_timeout
+                if effective_timeout not in (None, ""):
+                    call_kwargs["timeout"] = effective_timeout
                 if hint_result.diagnostics:
                     logger.debug("[PromptCache] %s", hint_result.diagnostics)
 

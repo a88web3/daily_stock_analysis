@@ -549,6 +549,67 @@ class TestAnalyzerGenerateText:
             "template_fallback": True,
         }
 
+    def test_call_litellm_impl_chain_budget_stops_before_next_model(self):
+        """DSA-05: 累计墙钟预算耗尽后，不再尝试后续 fallback 模型。"""
+        from src.analyzer import _AllModelsFailedError
+
+        analyzer = self._make_analyzer()
+        analyzer._config_override.litellm_model = "openai/primary-model"
+        analyzer._config_override.litellm_fallback_models = ["openai/fallback-model"]
+        analyzer._config_override.llm_model_list = []
+
+        called = []
+
+        def fake_dispatch(model, call_kwargs, **kwargs):
+            called.append(model)
+            raise RuntimeError("slow model transport error")
+
+        # 假时钟：每个模型消耗 35s，使 30s 总预算在首个模型后即耗尽；
+        # 时钟推进绑定在 dispatch 上，不依赖 monotonic 调用次数（更稳健）。
+        clock = {"t": 0.0}
+
+        def fake_monotonic():
+            return clock["t"]
+
+        def consuming_dispatch(model, call_kwargs, **kwargs):
+            clock["t"] += 35.0
+            return fake_dispatch(model, call_kwargs, **kwargs)
+
+        with patch.object(analyzer, "_dispatch_litellm_completion", side_effect=consuming_dispatch), \
+             patch("src.analyzer.time.monotonic", side_effect=fake_monotonic):
+            with pytest.raises(_AllModelsFailedError):
+                analyzer._call_litellm_impl(
+                    "写一份复盘",
+                    {"max_tokens": 128, "temperature": 0.7, "timeout": 30},
+                )
+
+        # 预算耗尽后只尝试了第一个模型，未触碰 fallback
+        assert called == ["openai/primary-model"], called
+
+    def test_call_litellm_impl_no_timeout_means_no_chain_cap(self):
+        """DSA-05: 未配置 timeout 时不设链上限（透传上游语义），两模型都尝试。"""
+        from src.analyzer import _AllModelsFailedError
+
+        analyzer = self._make_analyzer()
+        analyzer._config_override.litellm_model = "openai/primary-model"
+        analyzer._config_override.litellm_fallback_models = ["openai/fallback-model"]
+        analyzer._config_override.llm_model_list = []
+
+        called = []
+
+        def fake_dispatch(model, call_kwargs, **kwargs):
+            called.append(model)
+            raise RuntimeError("transport error")
+
+        with patch.object(analyzer, "_dispatch_litellm_completion", side_effect=fake_dispatch):
+            with pytest.raises(_AllModelsFailedError):
+                analyzer._call_litellm_impl(
+                    "写一份复盘",
+                    {"max_tokens": 128, "temperature": 0.7},  # 无 timeout
+                )
+
+        assert called == ["openai/primary-model", "openai/fallback-model"], called
+
     def test_call_litellm_impl_tracks_last_model_when_all_attempts_fail(self):
         from src.analyzer import _AllModelsFailedError
 
