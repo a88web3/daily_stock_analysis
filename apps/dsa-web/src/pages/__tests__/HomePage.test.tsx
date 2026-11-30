@@ -2774,6 +2774,104 @@ describe('HomePage', () => {
     expect(systemConfigApi.getConfig).not.toHaveBeenCalled();
   });
 
+  it('H-3: polls market review serially so a slow response cannot overlap the next tick', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+      vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'cn',
+        taskId: 'task-1',
+      });
+      // Each getStatus returns a pending promise we resolve by hand, so we can
+      // observe whether polling overlaps (old setInterval) or waits (new).
+      let resolvePoll: ((value: any) => void) | null = null;
+      vi.mocked(analysisApi.getStatus).mockImplementation(
+        () => new Promise<any>((resolve) => { resolvePoll = resolve; }),
+      );
+
+      render(
+        <MemoryRouter>
+          <HomePage />
+        </MemoryRouter>,
+      );
+      await act(async () => { await Promise.resolve(); });
+
+      fireEvent.click(screen.getByRole('button', { name: 'A股大盘复盘' }));
+      await act(async () => { await Promise.resolve(); });
+
+      expect(analysisApi.getStatus).toHaveBeenCalledTimes(1);
+
+      // Many intervals pass while the first request is still in flight.
+      await act(async () => { await vi.advanceTimersByTimeAsync(8000); });
+      // Serial: no additional request is fired until the pending one settles.
+      expect(analysisApi.getStatus).toHaveBeenCalledTimes(1);
+
+      // Tick 1 reports progress -> schedules exactly one next tick.
+      await act(async () => { resolvePoll!({ taskId: 'task-1', status: 'processing', progress: 40 }); });
+      expect(analysisApi.getStatus).toHaveBeenCalledTimes(1);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      expect(analysisApi.getStatus).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        resolvePoll!({ taskId: 'task-1', status: 'completed', marketReviewReport: '完成报告' });
+      });
+      expect(screen.getByText('大盘复盘已完成')).toBeInTheDocument();
+      expect(screen.getByText('完成报告')).toBeInTheDocument();
+    } finally {
+      vi.runOnlyPendingTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it('H-3: drops an in-flight poll after unmount (no setState, no reschedule, no refresh)', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+      vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'us',
+        taskId: 'task-us',
+      });
+      let resolvePoll: ((value: any) => void) | null = null;
+      vi.mocked(analysisApi.getStatus).mockImplementation(
+        () => new Promise<any>((resolve) => { resolvePoll = resolve; }),
+      );
+
+      const { unmount } = render(
+        <MemoryRouter>
+          <HomePage />
+        </MemoryRouter>,
+      );
+      await act(async () => { await Promise.resolve(); });
+
+      fireEvent.click(screen.getByRole('button', { name: '美股大盘复盘' }));
+      await act(async () => { await Promise.resolve(); });
+      expect(analysisApi.getStatus).toHaveBeenCalledTimes(1);
+
+      // Unmount WHILE the first getStatus is still in flight. In the old
+      // setInterval design the timer is created only after this await resolves,
+      // so cleanup has nothing to clear yet and a leaked interval survives.
+      unmount();
+
+      // The in-flight request now resolves as `processing` (would reschedule).
+      await act(async () => { resolvePoll!({ taskId: 'task-us', status: 'processing', progress: 30 }); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+
+      // New code: after unmount nothing reschedules — exactly one call total.
+      // Old code: a leaked interval fires getStatus every 2s over 10s (5+ calls).
+      expect(analysisApi.getStatus).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.runOnlyPendingTimers();
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps report language unset when only the UI language is English', async () => {
     window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
     vi.mocked(historyApi.getList).mockResolvedValue({

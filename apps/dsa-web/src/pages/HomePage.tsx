@@ -327,8 +327,18 @@ const HomePage: React.FC = () => {
     new Map(),
   );
   const duplicateBannerTimer = useRef<number | null>(null);
-  // DSA-26: 每个市场一个独立轮询定时器，支持 cn/us 并行复盘各自轮询。
-  const marketReviewPollTimers = useRef<Record<MarketReviewRegionKey, number | null>>({ cn: null, us: null });
+  // DSA-26 / H-3: 每个市场一个独立轮询槽位，支持 cn/us 并行复盘各自轮询。
+  // 用 {taskId, generation, timer} 替代裸 timer id：
+  // - 串行 setTimeout（而非 setInterval）避免异步 poll 重叠、旧响应覆盖新终态；
+  // - generation 让 cleanup / 换任务后的迟到响应被丢弃，不再 setState 到已卸载组件。
+  type PollSlot = { taskId: string | null; generation: number; timer: number | null };
+  const marketReviewPollSlots = useRef<Record<MarketReviewRegionKey, PollSlot>>({
+    cn: { taskId: null, generation: 0, timer: null },
+    us: { taskId: null, generation: 0, timer: null },
+  });
+  // H-3: set on unmount so any in-flight poll() resuming after teardown is dropped
+  // instead of calling setState on an unmounted component.
+  const homePageUnmountedRef = useRef(false);
   const stockBarLoadStartedRef = useRef(false);
   const taskPanelPreferenceSettledRef = useRef(readTaskPanelCollapsedPreference() !== null);
   const dashboardScrollRef = useRef<HTMLElement | null>(null);
@@ -338,13 +348,15 @@ const HomePage: React.FC = () => {
   const strategyInitialFocusIndexRef = useRef<number | null>(null);
 
   const stopMarketReviewPolling = useCallback((region?: MarketReviewRegionKey) => {
-    const timers = marketReviewPollTimers.current;
+    const slots = marketReviewPollSlots.current;
     const keys = region ? [region] : MARKET_REVIEW_REGION_KEYS;
     keys.forEach((key) => {
-      if (timers[key] !== null) {
-        window.clearInterval(timers[key]!);
-        timers[key] = null;
+      const slot = slots[key];
+      if (slot.timer !== null) {
+        window.clearTimeout(slot.timer);
       }
+      // Bump generation so any in-flight poll() for the old task is ignored.
+      slots[key] = { taskId: null, generation: slot.generation + 1, timer: null };
     });
   }, []);
 
@@ -362,7 +374,15 @@ const HomePage: React.FC = () => {
     scrollContainer.scrollTop = 0;
   }, []);
 
-  useEffect(() => stopMarketReviewPolling, [stopMarketReviewPolling]);
+  // H-3: on unmount mark the page dead *before* clearing timers so any poll()
+  // awaiting getStatus() resolves into a no-op instead of a setState warning.
+  useEffect(() => {
+    homePageUnmountedRef.current = false;
+    return () => {
+      homePageUnmountedRef.current = true;
+      stopMarketReviewPolling();
+    };
+  }, [stopMarketReviewPolling]);
   const [setupStatus, setSetupStatus] = useState<SetupStatusResponse | null>(null);
 
   const {
@@ -994,22 +1014,65 @@ const HomePage: React.FC = () => {
       const intervalMs = 2000;
       let attempts = 0;
 
-      const poll = async (): Promise<boolean> => {
+      // Claim the slot for this task; the generation guards every async resume.
+      const generation = marketReviewPollSlots.current[region].generation;
+      marketReviewPollSlots.current[region] = { taskId, generation, timer: null };
+      const isCurrent = (): boolean => {
+        // Component unmounted, or a newer task/stop superseded this poll.
+        if (homePageUnmountedRef.current) {
+          return false;
+        }
+        const slot = marketReviewPollSlots.current[region];
+        return slot.generation === generation && slot.taskId === taskId;
+      };
+
+      const scheduleNext = (): void => {
+        if (!isCurrent()) {
+          return;
+        }
+        const slot = marketReviewPollSlots.current[region];
+        if (slot.timer !== null) {
+          window.clearTimeout(slot.timer);
+        }
+        slot.timer = window.setTimeout(() => {
+          void runPoll();
+        }, intervalMs);
+      };
+
+      const finish = (): void => {
+        stopMarketReviewPolling(region);
+      };
+
+      // Serial polling: the next tick is only scheduled after this one settles,
+      // so a slow `getStatus()` can never overlap a newer one.
+      const runPoll = async (): Promise<void> => {
+        if (!isCurrent()) {
+          return;
+        }
+
         if (attempts >= maxAttempts) {
-          stopMarketReviewPolling(region);
+          if (!isCurrent()) {
+            return;
+          }
+          finish();
           setRegionNotice(region, {
             variant: 'danger',
             title: t('home.marketReviewTimeout'),
             message: t('home.marketReviewTimeoutMessage'),
           });
           scrollMarketReviewFeedbackIntoView();
-          return false;
+          return;
         }
 
         attempts += 1;
 
         try {
           const status = await analysisApi.getStatus(taskId);
+          // H-3: the response may have landed after unmount or after a newer
+          // task/stop superseded this poll — drop it instead of setState.
+          if (!isCurrent()) {
+            return;
+          }
           if (status.status === 'pending' || status.status === 'processing') {
             // 进行中：只更新本市场的进度通知；不清空共享报告视图，
             // 避免并行时把另一市场刚完成的报告清掉。
@@ -1023,7 +1086,8 @@ const HomePage: React.FC = () => {
                 ? t('home.taskStatusWithRegion', { status: status.status, progress, region: status.region })
                 : t('home.taskStatus', { status: status.status, progress }),
             });
-            return true;
+            scheduleNext();
+            return;
           }
 
           if (status.status === 'completed') {
@@ -1041,8 +1105,13 @@ const HomePage: React.FC = () => {
             });
             setRegionError(region, null);
             await refreshMarketReviewHistory(true);
-            scrollMarketReviewFeedbackIntoView();
-            return false;
+            // Completion is a settled fact: `stopMarketReviewPolling` above already
+            // bumped the generation, so `isCurrent()` is intentionally not used here.
+            // Only skip the DOM scroll when the page has unmounted.
+            if (!homePageUnmountedRef.current) {
+              scrollMarketReviewFeedbackIntoView();
+            }
+            return;
           }
 
           if (status.status === 'failed') {
@@ -1061,7 +1130,7 @@ const HomePage: React.FC = () => {
             );
             setRegionNotice(region, null);
             scrollMarketReviewFeedbackIntoView();
-            return false;
+            return;
           }
 
           stopMarketReviewPolling(region);
@@ -1071,31 +1140,25 @@ const HomePage: React.FC = () => {
             message: t('home.unknownTaskStatus', { status: status.status }),
           });
           scrollMarketReviewFeedbackIntoView();
-          return false;
+          return;
         } catch (err: unknown) {
+          if (!isCurrent()) {
+            return;
+          }
           const parsed = getParsedApiError(err);
           if (attempts >= maxAttempts) {
             stopMarketReviewPolling(region);
             setRegionError(region, parsed);
             setRegionNotice(region, null);
             scrollMarketReviewFeedbackIntoView();
-            return false;
+            return;
           }
-          return true;
+          scheduleNext();
+          return;
         }
-
-        return true;
       };
 
-      if (await poll()) {
-        marketReviewPollTimers.current[region] = window.setInterval(() => {
-          void poll().then((shouldContinue) => {
-            if (!shouldContinue) {
-              stopMarketReviewPolling(region);
-            }
-          });
-        }, intervalMs);
-      }
+      await runPoll();
     },
     [refreshMarketReviewHistory, scrollMarketReviewFeedbackIntoView, setRegionError, setRegionNotice, stopMarketReviewPolling, t],
   );
