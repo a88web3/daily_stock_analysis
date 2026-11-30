@@ -271,14 +271,18 @@ def _isolated_market_review_lock_path(tmp_path_factory):
     lock_dir = tmp_path_factory.mktemp("market_review_lock")
     original = _mrl.market_review_lock_path
 
-    def _patched(config):
+    def _patched(config, region=None):
         # Only redirect *stub* configs without database_path (the production-
         # lock contention case). Tests that set an explicit/relative path —
         # e.g. test_relative_database_path_lock_follows_cwd verifying cwd
         # semantics — must keep the real resolution behavior.
         if getattr(config, "database_path", None):
-            return original(config)
-        return lock_dir / "market_review.lock"
+            return original(config, region)
+        # Mirror the real per-region filename logic so parallel cn/us lock tests
+        # stay distinct while combined/None runs collapse to the global file.
+        key = _mrl._region_lock_key(region)
+        suffix = f".{key}" if key else ""
+        return lock_dir / f"market_review{suffix}.lock"
 
     _mrl.market_review_lock_path = _patched
     try:

@@ -402,7 +402,7 @@ class DailyMarketContextService:
     ) -> Optional[DailyMarketContext]:
         owns_lock = lock_token is None
         if lock_token is None:
-            lock_token = try_acquire_market_review_lock(config)
+            lock_token = try_acquire_market_review_lock(config, region)
         report_language = normalize_report_language(getattr(config, "report_language", "zh"))
         cache_key = self._cache_key(
             context_date=target_date,
@@ -536,7 +536,7 @@ class DailyMarketContextService:
                 self._cache[cache_key] = context
                 return context
 
-            lock_token = try_acquire_market_review_lock(config)
+            lock_token = try_acquire_market_review_lock(config, region)
             if lock_token is not None:
                 try:
                     context = self._load_same_day_history(

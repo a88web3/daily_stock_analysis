@@ -14,11 +14,12 @@ import src.core.market_review_lock as market_review_lock
 
 class MarketReviewNoFcntlLockTestCase(unittest.TestCase):
     def setUp(self) -> None:
-        self._orig_running = market_review_lock._market_review_running
-        market_review_lock._market_review_running = False
+        self._orig_keys = set(market_review_lock._market_review_running_keys)
+        market_review_lock._market_review_running_keys.clear()
 
     def tearDown(self) -> None:
-        market_review_lock._market_review_running = self._orig_running
+        market_review_lock._market_review_running_keys.clear()
+        market_review_lock._market_review_running_keys.update(self._orig_keys)
 
     @staticmethod
     def _write_lock_file(path: Path, pid: int, started_at: datetime) -> None:
@@ -27,6 +28,70 @@ class MarketReviewNoFcntlLockTestCase(unittest.TestCase):
             f"pid={pid}\nstarted_at={started_at.isoformat()}\n",
             encoding="utf-8",
         )
+
+    # ---- DSA-26: per-region locking (cn / us run in parallel) ----
+
+    def test_cn_and_us_locks_are_independent(self) -> None:
+        """Two different single-market reviews must run concurrently."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = SimpleNamespace(database_path=str(Path(temp_dir) / "stock_analysis.db"))
+            cn = market_review_lock.try_acquire_market_review_lock(config, "cn")
+            us = market_review_lock.try_acquire_market_review_lock(config, "us")
+            try:
+                self.assertIsNotNone(cn)
+                self.assertIsNotNone(us)
+                # Distinct lock files per region.
+                self.assertEqual(cn.path.name, "market_review.cn.lock")
+                self.assertEqual(us.path.name, "market_review.us.lock")
+            finally:
+                market_review_lock.release_market_review_lock(cn)
+                market_review_lock.release_market_review_lock(us)
+
+    def test_same_region_second_acquire_is_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = SimpleNamespace(database_path=str(Path(temp_dir) / "stock_analysis.db"))
+            first = market_review_lock.try_acquire_market_review_lock(config, "us")
+            try:
+                self.assertIsNotNone(first)
+                self.assertIsNone(
+                    market_review_lock.try_acquire_market_review_lock(config, "us")
+                )
+            finally:
+                market_review_lock.release_market_review_lock(first)
+            # After release, the same region can be taken again.
+            again = market_review_lock.try_acquire_market_review_lock(config, "us")
+            self.assertIsNotNone(again)
+            market_review_lock.release_market_review_lock(again)
+
+    def test_combined_region_is_exclusive_against_single(self) -> None:
+        """A 'both'/multi-region run uses the global key and blocks/gets blocked."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = SimpleNamespace(database_path=str(Path(temp_dir) / "stock_analysis.db"))
+            us = market_review_lock.try_acquire_market_review_lock(config, "us")
+            try:
+                self.assertIsNotNone(us)
+                # 'both' must not overlap a running per-region review...
+                self.assertIsNone(
+                    market_review_lock.try_acquire_market_review_lock(config, "both")
+                )
+                # ...and a per-region review must not overlap a held 'both'.
+                market_review_lock.release_market_review_lock(us)
+                both = market_review_lock.try_acquire_market_review_lock(config, "both")
+                self.assertIsNotNone(both)
+                self.assertIsNone(
+                    market_review_lock.try_acquire_market_review_lock(config, "cn")
+                )
+                market_review_lock.release_market_review_lock(both)
+            finally:
+                market_review_lock._market_review_running_keys.clear()
+
+    def test_region_key_normalization(self) -> None:
+        self.assertEqual(market_review_lock._region_lock_key(None), "")
+        self.assertEqual(market_review_lock._region_lock_key("  "), "")
+        self.assertEqual(market_review_lock._region_lock_key("CN"), "cn")
+        self.assertEqual(market_review_lock._region_lock_key("us"), "us")
+        self.assertEqual(market_review_lock._region_lock_key("both"), "")
+        self.assertEqual(market_review_lock._region_lock_key("cn,us"), "")
 
     def test_stale_no_fcntl_lock_file_is_recovered(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

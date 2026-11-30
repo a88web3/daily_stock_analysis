@@ -20,12 +20,13 @@ from src.services import analyzer_service
 
 @pytest.fixture(autouse=True)
 def _reset_market_review_running_flag():
-    original = market_review_lock._market_review_running
-    market_review_lock._market_review_running = False
+    original = set(market_review_lock._market_review_running_keys)
+    market_review_lock._market_review_running_keys.clear()
     try:
         yield
     finally:
-        market_review_lock._market_review_running = original
+        market_review_lock._market_review_running_keys.clear()
+        market_review_lock._market_review_running_keys.update(original)
 
 
 @pytest.fixture
@@ -100,7 +101,8 @@ def test_perform_market_review_passes_send_notification_false(review_config) -> 
         )
 
     assert result == "report"
-    acquire.assert_called_once_with(review_config)
+    # DSA-26: lock now carries the review region (None -> global key when unset).
+    acquire.assert_called_once_with(review_config, getattr(review_config, "market_review_region", None))
     pipeline_cls.assert_called_once()
     run_review.assert_called_once()
     kwargs = run_review.call_args.kwargs

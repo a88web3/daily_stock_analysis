@@ -694,7 +694,7 @@ def trigger_market_review(
         normalize_market_review_region_lenient(runtime_config.market_review_region) or "cn"
     )
 
-    lock_token = _try_acquire_market_review_lock(runtime_config)
+    lock_token = _try_acquire_market_review_lock(runtime_config, effective_region)
     if lock_token is None:
         raise api_error(409, "duplicate_market_review", "大盘复盘正在执行中，请稍后再试")
 

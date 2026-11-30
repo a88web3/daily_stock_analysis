@@ -19,7 +19,10 @@ except ImportError:  # pragma: no cover - Windows fallback
 
 
 _market_review_lock = threading.Lock()
-_market_review_running = False
+# DSA-26: per-region in-process guard so cn and us reviews run in parallel while
+# two runs of the *same* region still serialize. Keyed by the normalized region
+# token ("cn"/"us"/...); the legacy combined/None path uses key "" (exclusive).
+_market_review_running_keys: set[str] = set()
 _MARKET_REVIEW_LOCK_STALE_TTL_SECONDS = 24 * 60 * 60
 logger = logging.getLogger(__name__)
 
@@ -29,11 +32,32 @@ class MarketReviewExecutionLock:
     handle: Any
     path: Path
     uses_flock: bool
+    region_key: str = ""
 
 
-def market_review_lock_path(config: Config) -> Path:
+def _region_lock_key(region: Optional[str]) -> str:
+    """Normalize a region into a lock key.
+
+    A single market region (``cn``/``us``/...) gets its own key so different
+    markets can run concurrently. Multi-region (``both`` / ``cn,us``) or ``None``
+    collapses to the empty key, which stays globally exclusive to avoid racing a
+    per-region run against a combined run that also writes that region.
+    """
+    token = str(region or "").strip().lower()
+    if not token:
+        return ""
+    # Any combined/legacy marker -> exclusive global key.
+    if "," in token or token in {"both", "all"}:
+        return ""
+    return token
+
+
+def market_review_lock_path(config: Config, region: Optional[str] = None) -> Path:
     database_path = getattr(config, "database_path", "./data/stock_analysis.db")
-    return Path(database_path).parent / "market_review.lock"
+    key = _region_lock_key(region)
+    # Empty key keeps the historical filename (backward compatible).
+    filename = "market_review.lock" if not key else f"market_review.{key}.lock"
+    return Path(database_path).parent / filename
 
 
 def _write_market_review_lock_metadata(handle: Any) -> None:
@@ -143,6 +167,7 @@ def _is_stale_lock(lock_path: Path) -> bool:
 
 def try_acquire_market_review_lock(
     config: Config,
+    region: Optional[str] = None,
 ) -> Optional[MarketReviewExecutionLock]:
     """Acquire a process-local and same-host lock for market-review execution.
 
@@ -150,12 +175,22 @@ def try_acquire_market_review_lock(
     CLI, and scheduler market-review entrypoints in the same runtime from
     overlapping, and also dedupes same-host processes that share the data path.
     It does not provide cross-host/container dedupe for multi-instance deploys.
+
+    DSA-26: the lock is per-region. Single-market runs (``cn``, ``us``) take a
+    region-scoped lock and file so two different markets can run concurrently;
+    a combined/None run takes the global key and is exclusive against everything.
     """
-    global _market_review_running
-    lock_path = market_review_lock_path(config)
+    region_key = _region_lock_key(region)
+    lock_path = market_review_lock_path(config, region)
 
     with _market_review_lock:
-        if _market_review_running:
+        # Global (empty) key is exclusive against ANY held lock (so a combined
+        # "both" run never overlaps a per-region run, in either direction); a
+        # region key is blocked by the global key or the same region only.
+        if region_key == "":
+            if _market_review_running_keys:
+                return None
+        elif "" in _market_review_running_keys or region_key in _market_review_running_keys:
             return None
 
         lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -197,11 +232,12 @@ def try_acquire_market_review_lock(
             uses_flock = False
 
         _write_market_review_lock_metadata(handle)
-        _market_review_running = True
+        _market_review_running_keys.add(region_key)
         return MarketReviewExecutionLock(
             handle=handle,
             path=lock_path,
             uses_flock=uses_flock,
+            region_key=region_key,
         )
 
 
@@ -211,9 +247,8 @@ def release_market_review_lock(
     if lock_token is None:
         return
 
-    global _market_review_running
     with _market_review_lock:
-        _market_review_running = False
+        _market_review_running_keys.discard(getattr(lock_token, "region_key", ""))
 
     try:
         if lock_token.uses_flock and fcntl is not None:

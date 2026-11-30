@@ -128,7 +128,11 @@ def perform_market_review(
     if config is None:
         config = get_config()
 
-    lock_token = try_acquire_market_review_lock(config)
+    # DSA-26: lock the same region this call will review (config.market_review_region),
+    # so a cn service review and a us API review can run in parallel; a combined
+    # "both"/multi-region run resolves to the global key and stays exclusive.
+    review_region = getattr(config, "market_review_region", None)
+    lock_token = try_acquire_market_review_lock(config, review_region)
     if lock_token is None:
         logger.warning("Market review is already running, skipping this market review")
         return None
