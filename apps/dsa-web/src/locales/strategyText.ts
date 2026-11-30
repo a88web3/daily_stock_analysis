@@ -53,6 +53,14 @@ export const BUILTIN_STRATEGY_TEXT: Record<string, Record<UiLanguage, StrategyTe
     zh: { name: '热点题材', description: '跟踪政策、产业和市场热点，判断题材强度、板块扩散和个股相对强弱。' },
     en: { name: 'Hot Theme', description: 'Tracks policy, industry and market hot spots to judge theme strength, sector spillover and the relative strength of individual stocks.' },
   },
+  leveraged_bull_bear_rotation: {
+    zh: { name: '杠杆多空轮动', description: '在"3x 做多 ETF / 无杠杆底仓 / 现金"三档之间依据趋势状态机械轮动，识别顶部结构与趋势破坏时强制离场，避免杠杆品种深套。' },
+    en: { name: 'Leveraged Bull/Bear Rotation', description: 'Mechanically rotates among 3x long ETF / unleveraged core / cash based on trend state, forcing exits on topping structures and trend breaks to avoid deep drawdowns in leveraged products.' },
+  },
+  leveraged_etf_trend: {
+    zh: { name: '杠杆ETF趋势跟随', description: '面向美股 2x/3x 杠杆 ETF（TQQQ、SOXL、TSLL 等）的趋势跟随策略，以均线与动量确认持有方向，用波动率与回撤纪律对冲杠杆损耗，震荡市强制降杠杆。' },
+    en: { name: 'Leveraged ETF Trend Following', description: 'Trend-following strategy for US 2x/3x leveraged ETFs (TQQQ, SOXL, TSLL, etc.): confirms direction with moving averages and momentum, hedges volatility decay with drawdown discipline, and forces de-leveraging in choppy markets.' },
+  },
   ma_golden_cross: {
     zh: { name: '均线金叉', description: '检测均线金叉配合量能确认信号，经典的趋势反转/延续信号。' },
     en: { name: 'MA Golden Cross', description: 'Detects moving-average golden crosses confirmed by volume, a classic trend reversal/continuation signal.' },
@@ -64,6 +72,10 @@ export const BUILTIN_STRATEGY_TEXT: Record<string, Record<UiLanguage, StrategyTe
   shrink_pullback: {
     zh: { name: '缩量回踩', description: '检测缩量回踩均线支撑信号，趋势延续的理想入场点。' },
     en: { name: 'Shrink Volume Pullback', description: 'Detects low-volume pullbacks to moving-average support, an ideal trend-continuation entry point.' },
+  },
+  volatility_target: {
+    zh: { name: '波动率目标控制', description: '以组合目标年化波动率为锚，按已实现波动率动态调节杠杆 ETF 与无杠杆替代品的仓位比例；高波动降杠杆、低波动加回，规避杠杆损耗与回撤失控。' },
+    en: { name: 'Volatility Targeting', description: 'Anchors to a target portfolio annualized volatility and dynamically adjusts the mix of leveraged ETFs vs. unleveraged substitutes by realized volatility: de-lever in high vol, re-lever in low vol, avoiding decay and runaway drawdowns.' },
   },
   volume_breakout: {
     zh: { name: '放量突破', description: '检测放量突破阻力位信号。适用于股价接近已知阻力位时。' },

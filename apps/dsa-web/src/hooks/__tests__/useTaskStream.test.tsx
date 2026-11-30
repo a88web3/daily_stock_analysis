@@ -146,6 +146,10 @@ describe('useTaskStream', () => {
       skills: ['growth_quality'],
       region: 'jp,kr',
       assetType: 'index',
+      // DSA-12 observability fields (always present; defaults when the event omits them)
+      timedOut: false,
+      elapsedSeconds: undefined,
+      stalledSeconds: undefined,
     });
     expect(onTaskFlowEvent).toHaveBeenCalledWith(
       expect.objectContaining({ taskId: 'task-1' }),

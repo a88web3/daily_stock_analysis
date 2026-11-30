@@ -20,7 +20,6 @@ import { StockAutocomplete } from '../components/StockAutocomplete';
 import { StockHistoryTrendDrawer } from '../components/history';
 import { ReportMarkdownDrawer } from '../components/report/ReportMarkdownDrawer';
 import { MarketReviewReportView } from '../components/report/MarketReviewReportView';
-import { MarketReviewRegionSelector } from '../components/market-review/MarketReviewRegionSelector';
 import { ReportSummary } from '../components/report/ReportSummary';
 import { RunFlowPanel } from '../components/run-flow';
 import { TaskPanel } from '../components/tasks';
@@ -42,7 +41,6 @@ import type {
   AnalyzeAsyncResponse,
   HistoryItem,
   MarketReviewPayload,
-  MarketReviewRegion,
   StockBarItem,
   TaskInfo,
 } from '../types/analysis';
@@ -56,6 +54,12 @@ type MarketReviewNotice = {
   title: string;
   message: string;
 } | null;
+
+// DSA-26: 首页 A 股 / 美股两个独立复盘入口；各自独立的提交状态、通知与轮询，可并行。
+type MarketReviewRegionKey = 'cn' | 'us';
+const MARKET_REVIEW_REGION_KEYS: readonly MarketReviewRegionKey[] = ['cn', 'us'];
+const INITIAL_SUBMITTING_BY_REGION: Record<MarketReviewRegionKey, boolean> = { cn: false, us: false };
+const INITIAL_NOTICE_BY_REGION: Record<MarketReviewRegionKey, MarketReviewNotice> = { cn: null, us: null };
 
 type RunFlowDrawerState =
   | { open: false }
@@ -289,12 +293,13 @@ const HomePage: React.FC = () => {
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [samplePreviewOpen, setSamplePreviewOpen] = useState(false);
-  const [isSubmittingMarketReview, setIsSubmittingMarketReview] = useState(false);
-  const [marketReviewNotice, setMarketReviewNotice] = useState<MarketReviewNotice>(null);
-  const [marketReviewError, setMarketReviewError] = useState<ParsedApiError | null>(null);
+  // DSA-26: per-region 独立状态，A股/美股可同时提交、独立显示进度与错误。
+  const [submittingMarketReviewByRegion, setSubmittingMarketReviewByRegion] = useState<Record<MarketReviewRegionKey, boolean>>(INITIAL_SUBMITTING_BY_REGION);
+  const [marketReviewNoticeByRegion, setMarketReviewNoticeByRegion] = useState<Record<MarketReviewRegionKey, MarketReviewNotice>>(INITIAL_NOTICE_BY_REGION);
+  const [marketReviewErrorByRegion, setMarketReviewErrorByRegion] = useState<Record<MarketReviewRegionKey, ParsedApiError | null>>({ cn: null, us: null });
+  // 报告主体仍为单一视图：展示最近一次完成的复盘（无论哪个市场）。
   const [marketReviewReport, setMarketReviewReport] = useState<string | null>(null);
   const [marketReviewPayload, setMarketReviewPayload] = useState<MarketReviewPayload | null>(null);
-  const [marketReviewRegionOverride, setMarketReviewRegionOverride] = useState<MarketReviewRegion[] | undefined>();
   const [analysisSkills, setAnalysisSkills] = useState<SkillInfo[]>([]);
   const [selectedStrategyId, setSelectedStrategyId] = useState('');
   const [strategyMenuOpen, setStrategyMenuOpen] = useState(false);
@@ -322,7 +327,8 @@ const HomePage: React.FC = () => {
     new Map(),
   );
   const duplicateBannerTimer = useRef<number | null>(null);
-  const marketReviewPollTimer = useRef<number | null>(null);
+  // DSA-26: 每个市场一个独立轮询定时器，支持 cn/us 并行复盘各自轮询。
+  const marketReviewPollTimers = useRef<Record<MarketReviewRegionKey, number | null>>({ cn: null, us: null });
   const stockBarLoadStartedRef = useRef(false);
   const taskPanelPreferenceSettledRef = useRef(readTaskPanelCollapsedPreference() !== null);
   const dashboardScrollRef = useRef<HTMLElement | null>(null);
@@ -331,11 +337,15 @@ const HomePage: React.FC = () => {
   const strategyItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const strategyInitialFocusIndexRef = useRef<number | null>(null);
 
-  const stopMarketReviewPolling = useCallback(() => {
-    if (marketReviewPollTimer.current !== null) {
-      window.clearInterval(marketReviewPollTimer.current);
-      marketReviewPollTimer.current = null;
-    }
+  const stopMarketReviewPolling = useCallback((region?: MarketReviewRegionKey) => {
+    const timers = marketReviewPollTimers.current;
+    const keys = region ? [region] : MARKET_REVIEW_REGION_KEYS;
+    keys.forEach((key) => {
+      if (timers[key] !== null) {
+        window.clearInterval(timers[key]!);
+        timers[key] = null;
+      }
+    });
   }, []);
 
   const scrollMarketReviewFeedbackIntoView = useCallback(() => {
@@ -516,6 +526,10 @@ const HomePage: React.FC = () => {
   const reportLanguage = normalizeReportLanguage(selectedReport?.meta.reportLanguage);
   const liveMarketReviewLanguage = normalizeReportLanguage(marketReviewPayload?.language);
   const isMarketReviewHistoryReport = selectedReport?.meta.reportType === 'market_review';
+  // DSA-26: 报告视图“重跑”按钮对准当前展示报告所属市场（payload.region），无法判定时回退 cn。
+  const marketReviewRerunRegion: MarketReviewRegionKey = (
+    marketReviewPayload?.region === 'us' ? 'us' : 'cn'
+  );
   const isHistoryTrendUnavailable = !selectedReport || !selectedReport.meta.stockCode;
 
   useEffect(() => {
@@ -835,12 +849,23 @@ const HomePage: React.FC = () => {
     };
   }, [canLookupWatchlistHistory, getWatchlistCodeKey, watchlistHistoryRetryVersion, watchlistMissingHistoryEntries, watchlistMissingHistorySignature]);
 
+  // DSA-26: per-region setter 辅助，集中更新各市场独立的提交/通知/错误状态。
+  const setRegionSubmitting = useCallback((region: MarketReviewRegionKey, value: boolean) => {
+    setSubmittingMarketReviewByRegion((prev) => ({ ...prev, [region]: value }));
+  }, []);
+  const setRegionNotice = useCallback((region: MarketReviewRegionKey, notice: MarketReviewNotice) => {
+    setMarketReviewNoticeByRegion((prev) => ({ ...prev, [region]: notice }));
+  }, []);
+  const setRegionError = useCallback((region: MarketReviewRegionKey, error: ParsedApiError | null) => {
+    setMarketReviewErrorByRegion((prev) => ({ ...prev, [region]: error }));
+  }, []);
+
   const clearMarketReviewState = useCallback(() => {
     stopMarketReviewPolling();
     setMarketReviewReport(null);
     setMarketReviewPayload(null);
-    setMarketReviewNotice(null);
-    setMarketReviewError(null);
+    setMarketReviewNoticeByRegion(INITIAL_NOTICE_BY_REGION);
+    setMarketReviewErrorByRegion({ cn: null, us: null });
   }, [stopMarketReviewPolling]);
 
   const handleHistoryItemClick = useCallback((recordId: number) => {
@@ -962,8 +987,8 @@ const HomePage: React.FC = () => {
   }, []);
 
   const pollMarketReviewStatus = useCallback(
-    async (taskId: string) => {
-      stopMarketReviewPolling();
+    async (taskId: string, region: MarketReviewRegionKey) => {
+      stopMarketReviewPolling(region);
 
       const maxAttempts = 120;
       const intervalMs = 2000;
@@ -971,10 +996,8 @@ const HomePage: React.FC = () => {
 
       const poll = async (): Promise<boolean> => {
         if (attempts >= maxAttempts) {
-          stopMarketReviewPolling();
-          setMarketReviewReport(null);
-          setMarketReviewPayload(null);
-          setMarketReviewNotice({
+          stopMarketReviewPolling(region);
+          setRegionNotice(region, {
             variant: 'danger',
             title: t('home.marketReviewTimeout'),
             message: t('home.marketReviewTimeoutMessage'),
@@ -988,12 +1011,12 @@ const HomePage: React.FC = () => {
         try {
           const status = await analysisApi.getStatus(taskId);
           if (status.status === 'pending' || status.status === 'processing') {
-            setMarketReviewReport(null);
-            setMarketReviewPayload(null);
+            // 进行中：只更新本市场的进度通知；不清空共享报告视图，
+            // 避免并行时把另一市场刚完成的报告清掉。
             const progress = typeof status.progress === 'number'
               ? `${status.progress}%`
               : t('home.progressActive');
-            setMarketReviewNotice({
+            setRegionNotice(region, {
               variant: 'warning',
               title: t('home.marketReviewInProgress'),
               message: status.region
@@ -1004,28 +1027,28 @@ const HomePage: React.FC = () => {
           }
 
           if (status.status === 'completed') {
-            stopMarketReviewPolling();
+            stopMarketReviewPolling(region);
             const marketReviewText = typeof status.marketReviewReport === 'string'
               ? status.marketReviewReport
               : '';
+            // 报告视图为单例：展示最近完成的一份（无论 cn 还是 us）。
             setMarketReviewReport(marketReviewText ? marketReviewText.trim() : null);
             setMarketReviewPayload(status.marketReviewPayload ?? null);
-            setMarketReviewNotice({
+            setRegionNotice(region, {
               variant: 'success',
               title: t('home.marketReviewCompleted'),
               message: marketReviewText ? t('home.marketReviewCompletedWithReport') : t('home.marketReviewCompletedWithoutReport'),
             });
-            setMarketReviewError(null);
+            setRegionError(region, null);
             await refreshMarketReviewHistory(true);
             scrollMarketReviewFeedbackIntoView();
             return false;
           }
 
           if (status.status === 'failed') {
-            stopMarketReviewPolling();
-            setMarketReviewReport(null);
-            setMarketReviewPayload(null);
-            setMarketReviewError(
+            stopMarketReviewPolling(region);
+            setRegionError(
+              region,
               getParsedApiError({
                 response: {
                   status: 500,
@@ -1036,15 +1059,13 @@ const HomePage: React.FC = () => {
                 },
               }),
             );
-            setMarketReviewNotice(null);
+            setRegionNotice(region, null);
             scrollMarketReviewFeedbackIntoView();
             return false;
           }
 
-          stopMarketReviewPolling();
-          setMarketReviewReport(null);
-          setMarketReviewPayload(null);
-          setMarketReviewNotice({
+          stopMarketReviewPolling(region);
+          setRegionNotice(region, {
             variant: 'danger',
             title: t('home.marketReviewUnknownStatus'),
             message: t('home.unknownTaskStatus', { status: status.status }),
@@ -1054,11 +1075,9 @@ const HomePage: React.FC = () => {
         } catch (err: unknown) {
           const parsed = getParsedApiError(err);
           if (attempts >= maxAttempts) {
-            stopMarketReviewPolling();
-            setMarketReviewReport(null);
-            setMarketReviewPayload(null);
-            setMarketReviewError(parsed);
-            setMarketReviewNotice(null);
+            stopMarketReviewPolling(region);
+            setRegionError(region, parsed);
+            setRegionNotice(region, null);
             scrollMarketReviewFeedbackIntoView();
             return false;
           }
@@ -1069,32 +1088,30 @@ const HomePage: React.FC = () => {
       };
 
       if (await poll()) {
-        marketReviewPollTimer.current = window.setInterval(() => {
+        marketReviewPollTimers.current[region] = window.setInterval(() => {
           void poll().then((shouldContinue) => {
             if (!shouldContinue) {
-              stopMarketReviewPolling();
+              stopMarketReviewPolling(region);
             }
           });
         }, intervalMs);
       }
     },
-    [refreshMarketReviewHistory, scrollMarketReviewFeedbackIntoView, stopMarketReviewPolling, t],
+    [refreshMarketReviewHistory, scrollMarketReviewFeedbackIntoView, setRegionError, setRegionNotice, stopMarketReviewPolling, t],
   );
 
-  const handleTriggerMarketReview = useCallback(async () => {
+  const handleTriggerMarketReview = useCallback(async (region: MarketReviewRegionKey) => {
     setSamplePreviewOpen(false);
-    setIsSubmittingMarketReview(true);
-    setMarketReviewNotice(null);
-    setMarketReviewError(null);
-    setMarketReviewReport(null);
-    setMarketReviewPayload(null);
+    setRegionSubmitting(region, true);
+    setRegionNotice(region, null);
+    setRegionError(region, null);
     scrollMarketReviewFeedbackIntoView();
     try {
       const result = await analysisApi.triggerMarketReview({
         sendNotification: notify,
-        regions: marketReviewRegionOverride,
+        regions: [region],
       });
-      setMarketReviewNotice({
+      setRegionNotice(region, {
         variant: 'success',
         title: t('home.marketReviewSubmitted'),
         message: t('home.marketReviewSubmittedWithRegion', {
@@ -1105,16 +1122,16 @@ const HomePage: React.FC = () => {
       scrollMarketReviewFeedbackIntoView();
 
       if (result.taskId) {
-        await pollMarketReviewStatus(result.taskId);
+        await pollMarketReviewStatus(result.taskId, region);
       }
     } catch (err: unknown) {
-      setMarketReviewError(getParsedApiError(err));
-      setMarketReviewNotice(null);
+      setRegionError(region, getParsedApiError(err));
+      setRegionNotice(region, null);
       scrollMarketReviewFeedbackIntoView();
     } finally {
-      setIsSubmittingMarketReview(false);
+      setRegionSubmitting(region, false);
     }
-  }, [marketReviewRegionOverride, notify, pollMarketReviewStatus, scrollMarketReviewFeedbackIntoView, t]);
+  }, [notify, pollMarketReviewStatus, scrollMarketReviewFeedbackIntoView, setRegionError, setRegionNotice, setRegionSubmitting, t]);
 
   const todayDateKey = getTodayInShanghai();
   useEffect(() => {
@@ -1611,32 +1628,40 @@ const HomePage: React.FC = () => {
               ) : null}
             </div>
             <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-              <MarketReviewRegionSelector
-                value={marketReviewRegionOverride}
-                disabled={isSubmittingMarketReview}
-                onChange={setMarketReviewRegionOverride}
-              />
               <label className="flex h-10 flex-shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-subtle bg-surface/60 px-3 text-xs text-secondary-text select-none transition-colors hover:border-subtle-hover hover:text-foreground has-disabled:cursor-not-allowed has-disabled:opacity-50">
                 <input
                   type="checkbox"
                   checked={notify}
-                  disabled={isSubmittingMarketReview}
+                  disabled={submittingMarketReviewByRegion.cn || submittingMarketReviewByRegion.us}
                   onChange={(e) => setNotify(e.target.checked)}
                   className="h-3.5 w-3.5 rounded border-border accent-primary"
                 />
                 {t('home.notify')}
               </label>
+              {/* DSA-26: A 股 / 美股两个独立复盘按钮，可并行、各自独立进度 */}
               <Button
                 type="button"
                 variant="secondary"
                 size="md"
-                isLoading={isSubmittingMarketReview}
+                isLoading={submittingMarketReviewByRegion.cn}
                 loadingText={t('home.submitMarketReview')}
-                onClick={() => void handleTriggerMarketReview()}
+                onClick={() => void handleTriggerMarketReview('cn')}
                 className="h-10 flex-1 whitespace-nowrap md:flex-none"
               >
                 <BarChart3 className="h-4 w-4" aria-hidden="true" />
-                {t('home.marketReview')}
+                {t('home.marketReviewCn')}
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                size="md"
+                isLoading={submittingMarketReviewByRegion.us}
+                loadingText={t('home.submitMarketReview')}
+                onClick={() => void handleTriggerMarketReview('us')}
+                className="h-10 flex-1 whitespace-nowrap md:flex-none"
+              >
+                <BarChart3 className="h-4 w-4" aria-hidden="true" />
+                {t('home.marketReviewUs')}
               </Button>
               <button
                 type="button"
@@ -1738,26 +1763,35 @@ const HomePage: React.FC = () => {
             data-testid="home-dashboard-scroll"
             className="flex-1 min-w-0 min-h-0 overflow-x-auto overflow-y-auto px-3 pb-4 md:px-6 touch-pan-y"
           >
-            {marketReviewNotice ? (
-              <div className="mb-3">
-                <InlineAlert
-                  variant={marketReviewNotice.variant}
-                  title={marketReviewNotice.title}
-                  message={marketReviewNotice.message}
-                  className="rounded-xl px-3 py-2 text-xs shadow-none"
-                />
-              </div>
-            ) : null}
+            {/* DSA-26: 按市场分别渲染通知与错误，A股/美股状态互不覆盖 */}
+            {MARKET_REVIEW_REGION_KEYS.map((region) => {
+              const notice = marketReviewNoticeByRegion[region];
+              const error = marketReviewErrorByRegion[region];
+              return (
+                <div key={region}>
+                  {notice ? (
+                    <div className="mb-3">
+                      <InlineAlert
+                        variant={notice.variant}
+                        title={notice.title}
+                        message={notice.message}
+                        className="rounded-xl px-3 py-2 text-xs shadow-none"
+                      />
+                    </div>
+                  ) : null}
 
-            {marketReviewError ? (
-              <div className="mb-3">
-                <ApiErrorAlert
-                  error={marketReviewError}
-                  className="mb-1"
-                  onDismiss={() => setMarketReviewError(null)}
-                />
-              </div>
-            ) : null}
+                  {error ? (
+                    <div className="mb-3">
+                      <ApiErrorAlert
+                        error={error}
+                        className="mb-1"
+                        onDismiss={() => setRegionError(region, null)}
+                      />
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
 
             {marketReviewReport ? (
               <MarketReviewReportView
@@ -1811,10 +1845,10 @@ const HomePage: React.FC = () => {
                     <Button
                       variant="home-action-ai"
                       size="sm"
-                      disabled={isSubmittingMarketReview}
-                      isLoading={isSubmittingMarketReview}
+                      disabled={submittingMarketReviewByRegion[marketReviewRerunRegion]}
+                      isLoading={submittingMarketReviewByRegion[marketReviewRerunRegion]}
                       loadingText={t('home.submitMarketReview')}
-                      onClick={() => void handleTriggerMarketReview()}
+                      onClick={() => void handleTriggerMarketReview(marketReviewRerunRegion)}
                     >
                       <BarChart3 className="h-4 w-4" />
                       {t('home.rerunMarketReview')}

@@ -259,3 +259,56 @@
   - 后端：`PortfolioFutuSyncService.last_sync_at()` 从 ledger `futu:sync:*` 流水取最大 created_at（纯 DB，OpenD 掉线也可显示，fail-open）；`list_status()` 响应带 `last_sync_at`；`PortfolioFutuStatusResponse` 新增该字段。
   - 前端：持仓页加载与「刷新数据」时调用 `getFutuStatus` 回填「最近同步」时间戳（原本仅内存态、点同步后才显示、刷新页面即丢）；「刷新数据」按钮新增 title 明确职责边界（本地重读 vs 富途拉取），中英双语。
 - 测试：`test_portfolio_futu_sync_service.py` 9 passed（新增 last_sync_at 空->有、list_status 字段存在）；futu 持仓族 34 passed；api schema 29 passed；前端 tsc 干净、vitest 170 passed；重载后 `/futu/status` 实测返回 last_sync_at=2026-11-30T10:20:31。
+
+## 3c. P1-新：DSA-26 美股大盘复盘 — COMPLETED（2026-11-30，用户指派；验收见下方「DSA-26 验收记录」）
+
+目标：首页新增独立「美股大盘复盘」按钮，与 A 股复盘并行、独立保存/显示；复用 MarketAnalyzer + MarketReview + 任务队列，不重建分析系统。
+
+### 实测数据可用性（2026-11-30 真实网络，非虚构）
+
+| 类别 | 标的 | 实测结果 |
+|---|---|---|
+| 主指数 | SPX ^GSPC / IXIC ^IXIC / NDX ^NDX / DJI ^DJI / VIX ^VIX | 全可取；映射已存在，但 `_get_us_main_indices` 硬编码只返回 4 个（缺 NDX）→ 需补 |
+| 科技/半导体 | QQQ 650.99 / SOXX 134.07 / SMH 440.06 | ✓ yfinance 0.5s |
+| 杠杆 ETF | TQQQ 48.85 / SQQQ 45.76 / SOXL 36.57 / SOXS 52.94 | ✓ |
+| 宏观 | 美元指数 DX-Y.NYB 104.15 / 黄金 GC=F 3681.8 / 原油 CL=F 83.85 | ✓；美债 ^TNX 1d 返 nan，需 5d 周期（^TNX 4.94 实测可取） |
+| 行业轮动 | XLK 160.15 / XLF 57.16 / XLE 61.67 / XLV 184.19 / XLI 165.56 | ✓ |
+| 美联储/CPI/PCE/就业 | 无免费行情接口；属事件类 → 走既有 news/intelligence 源，缺失明确标注「数据未覆盖」，不编造 |
+
+### 架构现状与缺口
+
+- 已具备：`run_market_review(override_region="us")`、`MarketAnalyzer(region="us")`、US_PROFILE、后端 `POST /market-review` 接受 `region`、历史按 region 落库、前端 `MarketReviewRegionSelector` 已含 us 选项。
+- 缺口 1（并行阻塞）：`market_review_lock` 是**全局单锁**（模块级 `_market_review_running` + 单一 lock 文件），cn/us 无法同时执行（第二个 409）。→ 改为按 region 分锁，保持向后兼容。
+- 缺口 2（内容）：US_PROFILE `has_market_stats=False/has_sector_rankings=False`，当前 US 复盘基本只有 4 个指数，缺用户要求的 8 节内容。→ 扩展 US 数据采集（指数补 NDX + 科技/半导体/杠杆 ETF + 宏观 + 行业轮动 + 市场广度/波动率代理），缺失标注不编造。
+- 缺口 3（前端）：当前是 region 多选下拉，用户要「两个独立按钮、独立状态」。→ 首页拆成 A股 / 美股 两个按钮，各自独立任务状态轮询、独立历史展示。
+- 缺口 4（交易日历）：US 需按美东时区 + 夏令时 + 节假日识别交易阶段。→ 复用既有 `market_phase_context`（已支持 us 时区），核对节假日。
+
+### 施工顺序（分层，每层真实测试）
+
+1. 后端：锁按 region 分（cn/us 并行）——解锁并行验收的核心前提。
+2. 后端：US 数据层——新增 US 复盘数据获取（指数补 NDX；ETF/宏观/行业/广度），实测可用性已确认；缺失字段标注 `unavailable`。
+3. 后端：US prompt/报告分节——对照 8 节要求组织，控制 token。
+4. API：历史按 region 过滤；任务状态带 region；美股复盘端点贯通推送。
+5. 前端：首页两个独立按钮 + 独立状态 + 独立历史。
+6. 验收：A 股不受影响；美股全链路；双市场并行；真实测试后更新本清单。
+
+### DSA-26 验收记录（2026-11-30 19:2x–20:5x，真实端到端）
+
+**后端并行验收（服务重载后真实 API）**
+- 同时 POST region=cn 与 region=us → **两个都 202 accepted**（task 9d1772b4… / a6063da6…），无 409 —— per-region 锁生效。
+- 轮询证实真并行：poll 13 时 **us=completed 而 cn 仍 processing**；两者互不阻塞，最终都 completed。
+- 美股报告（2390 字）覆盖用户 8 节要求：SPX/IXIC/NDX/DJI/VIX 指数表、SOXX/SMH 半导体强弱、三倍做多/做空半导体与做空纳指（空头挤压解读）、美元指数走强+10Y 近 5%+黄金涨/油回落、XLK/XLY 领先 vs XLV/XLP/XLU 落后的行业轮动、盘面信号 57/100（偏暖需观察）、明日计划（均衡偏进攻/4-5 成仓/触发失效条件）。
+- 数据边界被模型采纳：报告明确「缺少涨跌家数、成交额汇总与资金流数据，行业 ETF 与杠杆 ETF 只能作代理指标」——未编造。
+- 交易日锚定：报告日期 2026-11-27（美东假日后最近完成交易日），非执行时刻。
+- A 股对照：region=cn 报告正常（2263 字），周六非交易日宽度数据缺失被正确标注为「不可验证状态」而非编造。
+- 历史独立保存：analysis_history id=70(cn) / id=69(us)，context_snapshot.market_review_region 区分。
+
+**前端（第 5 层）**
+- HomePage：移除区域多选下拉，改为「A股大盘复盘」「美股大盘复盘」两个独立按钮；提交状态/通知/错误/轮询定时器全部按 region 键控，可并行提交、独立显示进度；报告视图共享单例展示最近完成的一份；历史报告页「重跑」按钮按 payload.region 对准市场；新增 i18n 键（中英）。
+- 测试：HomePage.test 67 passed（7 处契约更新为双按钮）；全前端 vitest **1572 passed / 2 skipped**；tsc 干净；bundle 重建并部署（A股大盘复盘/美股大盘复盘文案已验证在产物中）。
+- 顺带修复两个既有前端缺陷（全量 vitest 暴露）：
+  1. `useTaskStream.test` 断言缺 DSA-12 新增的 timedOut/elapsedSeconds/stalledSeconds 字段（DSA-12 提交时漏跑前端测试，本次补齐契约）。
+  2. `strategyText.ts` 缺 31047c2 引入的 3 个杠杆 ETF 策略中文案（leveraged_bull_bear_rotation / leveraged_etf_trend / volatility_target），前端策略名会 undefined；已按 YAML display_name/description 逐字节对齐补齐中英双语。
+- 服务已重载（新 bundle + 全部后端改动），前端可直接强刷验证双按钮。
+
+**遗留（转 DSA-16/DSA-14 验收范围）**：前端 Playwright 按钮级冒烟；24h 长跑。DSA-26 本体六层（锁/采集/注入/API/前端/验收）全部完成。

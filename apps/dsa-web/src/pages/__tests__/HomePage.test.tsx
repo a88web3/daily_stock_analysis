@@ -2716,17 +2716,17 @@ describe('HomePage', () => {
       </MemoryRouter>,
     );
 
-    const regionSelector = await screen.findByRole('button', { name: '选择大盘复盘市场' });
-    expect(regionSelector).toHaveTextContent('服务器默认');
-    expect(regionSelector).not.toHaveTextContent('A 股');
+    // DSA-26: 工具栏是两个独立按钮（A股/美股），不再有区域下拉选择器。
+    expect(screen.queryByRole('button', { name: '选择大盘复盘市场' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '美股大盘复盘' })).toBeInTheDocument();
     expect(systemConfigApi.getConfig).not.toHaveBeenCalled();
 
-    fireEvent.click(await screen.findByRole('button', { name: '大盘复盘' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'A股大盘复盘' }));
 
     await waitFor(() => {
       expect(analysisApi.triggerMarketReview).toHaveBeenCalledWith({
         sendNotification: true,
-        regions: undefined,
+        regions: ['cn'],
       });
     });
     expect(await screen.findByText('大盘复盘已完成')).toBeInTheDocument();
@@ -2734,7 +2734,7 @@ describe('HomePage', () => {
     expect(analysisApi.getStatus).toHaveBeenCalledWith('task-1');
   });
 
-  it('submits a one-time multi-market override without saving system config', async () => {
+  it('submits a one-time US market review independently', async () => {
     vi.mocked(historyApi.getList).mockResolvedValue({
       total: 0,
       page: 1,
@@ -2745,14 +2745,14 @@ describe('HomePage', () => {
       status: 'accepted',
       sendNotification: true,
       message: '大盘复盘任务已提交',
-      region: 'cn,us',
-      taskId: 'task-region',
+      region: 'us',
+      taskId: 'task-us',
     });
     vi.mocked(analysisApi.getStatus).mockResolvedValue({
-      taskId: 'task-region',
+      taskId: 'task-us',
       status: 'completed',
-      marketReviewReport: '多市场复盘',
-      marketReviewPayload: { kind: 'market_review', region: 'cn,us', sections: [] },
+      marketReviewReport: '美股复盘',
+      marketReviewPayload: { kind: 'market_review', region: 'us', sections: [] },
     });
 
     render(
@@ -2761,17 +2761,16 @@ describe('HomePage', () => {
       </MemoryRouter>,
     );
 
-    fireEvent.click(await screen.findByRole('button', { name: '选择大盘复盘市场' }));
-    fireEvent.click(screen.getByRole('checkbox', { name: /A 股/ }));
-    fireEvent.click(screen.getByRole('checkbox', { name: /美股/ }));
-    fireEvent.click(screen.getByRole('button', { name: '大盘复盘' }));
+    // 点击美股按钮，必须只提交 us 区域，与 A 股按钮互不干扰。
+    fireEvent.click(await screen.findByRole('button', { name: '美股大盘复盘' }));
 
     await waitFor(() => {
       expect(analysisApi.triggerMarketReview).toHaveBeenCalledWith({
         sendNotification: true,
-        regions: ['cn', 'us'],
+        regions: ['us'],
       });
     });
+    expect(await screen.findByText('美股复盘')).toBeInTheDocument();
     expect(systemConfigApi.getConfig).not.toHaveBeenCalled();
   });
 
@@ -2818,13 +2817,13 @@ describe('HomePage', () => {
       target: { value: 'AAPL' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Analyze' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Market review' }));
+    fireEvent.click(screen.getByRole('button', { name: 'A-share Market Review' }));
 
     await waitFor(() => {
       expect(analysisApi.analyzeAsync).toHaveBeenCalled();
       expect(analysisApi.triggerMarketReview).toHaveBeenCalledWith({
         sendNotification: true,
-        regions: undefined,
+        regions: ['cn'],
       });
     });
     expect(vi.mocked(analysisApi.analyzeAsync).mock.calls[0]?.[0]).not.toHaveProperty('reportLanguage');
@@ -2869,7 +2868,7 @@ describe('HomePage', () => {
       </MemoryRouter>,
     );
 
-    fireEvent.click(await screen.findByRole('button', { name: '大盘复盘' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'A股大盘复盘' }));
 
     expect(await screen.findByRole('button', { name: 'Copy Markdown Source' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Copy Plain Text' })).toBeInTheDocument();
@@ -2916,7 +2915,7 @@ describe('HomePage', () => {
     });
     dashboardScroll.scrollTop = 480;
 
-    fireEvent.click(screen.getByRole('button', { name: '大盘复盘' }));
+    fireEvent.click(screen.getByRole('button', { name: 'A股大盘复盘' }));
 
     await waitFor(() => {
       expect(scrollToMock).toHaveBeenCalledWith({ top: 0, behavior: 'smooth' });
@@ -3000,7 +2999,7 @@ describe('HomePage', () => {
       </MemoryRouter>,
     );
 
-    fireEvent.click(await screen.findByRole('button', { name: '大盘复盘' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'A股大盘复盘' }));
 
     const dashboardScroll = screen.getByTestId('home-dashboard-scroll');
     const marketReviewReport = await screen.findByTestId('market-review-report');
@@ -3575,7 +3574,7 @@ describe('HomePage', () => {
 
     await screen.findByText('趋势维持强势');
 
-    fireEvent.click(screen.getByRole('button', { name: '大盘复盘' }));
+    fireEvent.click(screen.getByRole('button', { name: 'A股大盘复盘' }));
 
     await waitFor(() => {
       expect(screen.getByText('大盘复盘已完成')).toBeInTheDocument();
