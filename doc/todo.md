@@ -312,3 +312,83 @@
 - 服务已重载（新 bundle + 全部后端改动），前端可直接强刷验证双按钮。
 
 **遗留（转 DSA-16/DSA-14 验收范围）**：前端 Playwright 按钮级冒烟；24h 长跑。DSA-26 本体六层（锁/采集/注入/API/前端/验收）全部完成。
+
+---
+
+## 3d. Codex 代码审查结果（2026-11-30 21:3x，基线 08f945c..0ce296b）
+
+**审查范围**：DSA-26（5 个提交）+ DSA-05 修复，共 20 个改动文件、+1177/-142 行。
+**审查工具**：codexg 的 `codexg_review` 因仓库治理规则要求本地 OpenCode Worker，而 Worker 在只读沙箱启动阶段写日志被 EPERM 拦截（`~/.local/share/opencode/log/opencode.log`）无法运行；改用 `codexg_ask`（Codex CLI，read-only 沙箱）完成审查。
+**结论**：**需修改后合入**。Critical 0 项；High 3 项、Medium 2 项、Low 1 项。以下每条均已由本地代码独立复核确认，非采信 reviewer 结论。
+
+### High
+
+**H-1｜跨进程全局锁与分区域锁不互斥（最严重）**
+- 位置：`src/core/market_review_lock.py:60-67`（`market_review_lock_path`）、`main.py:622`、`bot/commands/market.py:90`
+- 根因：全局键 `""` → 文件 `market_review.lock`，`cn` → `market_review.cn.lock`，`us` → `market_review.us.lock`，是**三个不同 inode**；`flock` 只对同一 inode 互斥。因此进程 A 持 `market_review.cn.lock` 时，进程 B 仍能成功取得 `market_review.lock` 运行 `both`，二者并发写 cn 的报告与历史。
+- 加剧因素：`main.py:622` 与 `bot/commands/market.py:90` 调用 `try_acquire_market_review_lock(config)` **未传 region**，永远走全局文件锁，与 API 的分区文件在跨进程下完全可重叠。内存集合 `_market_review_running_keys` 只覆盖单进程，无法补救。
+- 影响面：单进程内并行（API 场景）验证通过，但 **CLI / Bot / 多进程 web worker 场景下并行隔离实际失效**。
+- 修复建议：建立统一的跨进程两层协议——各 region 先取公共协调文件的**共享锁**，再取自身**排他锁**；组合任务（`both`/`None`）只取公共文件**排他锁**。同时让 `main.py` 与 Bot 传入真实 `override_region`。补多进程测试：`cn↔us` 可并行、`both↔cn/us` 双向阻塞、API/CLI/Bot 交叉阻塞。
+
+**H-2｜采集器 15s 墙钟预算未传入 yfinance 网络调用**
+- 位置：`data_provider/us_market_review_fetcher.py:154-172`（`_batch_download`）
+- 根因：`remaining = deadline - time.monotonic()` 仅作**前置检查**，`yf.download(...)` 没有接收 `timeout=` 参数。网络卡死、代理异常或 Yahoo 长时间无响应时，主复盘会远超 15s，fail-open 只能在请求**返回之后**才发生——相当于预算形同虚设。
+- 修复建议：将 `remaining` 显式传入 `yf.download(timeout=remaining)`（需确认锁定依赖版本支持；不支持则用可取消的执行边界包装），并把超时单独归类为 `timeout` 而非混入 `error/no_data`。补一个「模拟阻塞调用」测试，断言在预算内返回。
+
+**H-3｜前端 per-region 轮询存在重叠执行与卸载后泄漏**
+- 位置：`apps/dsa-web/src/pages/HomePage.tsx:989-1098`（`pollMarketReviewStatus`）
+- 根因一：`window.setInterval(() => { void poll() })` 用**固定间隔**触发异步 `poll()`，不等待上一轮完成。若第 1 轮 `getStatus()` 慢返回 `processing`，第 2 轮先返回 `completed` 并 `stopMarketReviewPolling` 清掉 interval，随后第 1 轮才返回，会**把「进行中」重新写回通知**（旧响应覆盖新终态）。`attempts` 也是共享可变计数，重叠执行会相互干扰。
+- 根因二：若卸载发生在首次 `await poll()` 期间，cleanup（`:341-349`）只能清掉**已存在**的 timer；该请求恢复后在 `:1091` 仍会 `setInterval` 创建一个 cleanup 已无法捕获的定时器，并对已卸载组件 `setState`。
+- 修复建议：改为**串行 `setTimeout`**——仅在当前请求完成、任务 generation 仍有效且组件仍挂载时才排下一轮；用 `AbortController` 或 generation ref 在 cleanup 时忽略过期结果。每个 region 保存 `{taskId, generation, timer}`，所有状态更新前先校验是否为当前任务。补 fake-timer 用例：慢 pending 后快 completed、卸载时首轮未完成、同 region 切换新 task。
+
+### Medium
+
+**M-1｜缺目标日 bar 时会把旧 bar 标为 ok，且 prompt 不展示 as_of**
+- 位置：`data_provider/cross_asset_fetcher.py:129-161`（`_filter_close_to_target`）、`us_market_review_fetcher.py:196-204,245-251`、`src/market_analyzer.py:2342-2350`
+- 根因：`_filter_close_to_target` 只保证「**不晚于**目标日」（`row_date <= trade_date` 全部保留，取最后一根），但**不保证等于目标日**。例：目标 11-27，而下载窗口只返回到 11-26，则 11-26 的 bar 被当作当日数据并标记 `ok`；`stale_days=4` 的判定也因 11-26 距 11-27 仅 1 天而不会触发 stale。正常 prompt 行又不显示 `as_of`，模型无从察觉。
+- 与项目「绝不编造目标日数据」的红线存在张力：这不是编造数值，但属于**把非目标日数据呈现为目标日数据**。
+- 修复建议：日线复盘要求 `as_of == target`，否则降级为 `not_supported/stale`；若业务上允许 fallback 到上一交易日，则**必须**在 prompt 行显示 `as of YYYY-MM-DD`，并以 `as_of != target` 判定 stale。补周末/节假日/DST 周边/「仅目标日前一根 bar」测试。
+
+**M-2｜读取了未注册的配置属性 `us_market_review_fetch_timeout_seconds`**
+- 位置：`src/market_analyzer.py:751-754`
+- 根因：该属性在 `Config`、`.env.example`、`config_registry.py`、文档中**均无定义**（全仓库仅两处引用：此处 + 测试 mock）。生产环境会静默走 `getattr` 默认值 15.0；而测试里 `analyzer.config.us_market_review_fetch_timeout_seconds = 15.0` 制造了一条**生产不可配置**的路径，形成测试与生产的语义偏差。
+- 修复建议：二选一——删除该 `getattr`，明确使用固定内部预算常量；或正式将其加入 `Config` + 配置注册表 + `.env.example` + 文档，并定义 0/空值/非法值语义。
+
+### Low
+
+**L-1｜非数值 timeout 字符串的错误边界被改变**
+- 位置：`src/analyzer.py:3988-3989`
+- 根因：新代码 `float(requested_timeout)` 在 fallback 循环**外**执行。改动前是 `if requested_timeout not in (None, ""): call_kwargs["timeout"] = requested_timeout`——**非空非数值字符串**会原样透传给 LiteLLM 走既有失败处理并进入 fallback；改动后则直接抛 `ValueError` 中断整条链。
+- 已核实：`None` 与 `""` 在新旧代码下行为一致（均跳过预算计算），**不受影响**；负数与 `0` 会因 `> 0` 判断而跳过链上限，也与旧行为一致。**唯一差异是非空非数值字符串**。
+- 修复建议：循环前一次性 `try/except` 解析 timeout，非法值时保持旧透传行为（或统一转成项目标准配置错误）。补 `None/""/0/负数/数值字符串/非法字符串` 六组边界测试（当前仅覆盖「未传 timeout」与「预算耗尽」）。
+
+### 测试有效性缺口（横切）
+
+- **锁测试**仅在**同一 Python 进程**内验证内存集合，无法发现 H-1 的跨进程不互斥——这是本次最需要补的测试类型（`multiprocessing` 真实并发）。
+- **采集测试**验证了「排除晚于目标日」，但未验证 M-1（「仅有目标日前数据不得伪装当日」），也未验证 H-2 的真实 I/O timeout。
+- **HomePage 测试**只覆盖立即完成的 happy path，未覆盖 H-3 的重叠轮询、延迟响应、组件卸载。
+- **analyzer 预算测试**未覆盖 L-1 的非法 timeout 边界。
+
+### 已复核为「无问题」的项
+
+- `src/analyzer.py` 累计预算主逻辑正确：`remaining` 计算后立即判 `<= 0` 并 `break`，不会因浮点误差提前放弃（只有真正耗尽才 break）；`timeout` 未配置时完全跳过预算逻辑，与改动前字节级一致。
+- `market_review_lock.py` 的 in-process 集合竞态本身无问题：`_market_review_running_keys` 的检查与写入都在 `threading.Lock` 内完成；全局键检查已修正为 `any(key in running_keys)`，`both` 与 `cn/us` 在**单进程内**双向互斥正确。
+- `us_market_review_fetcher.py` 的 fail-open 完整：单符号异常被 `except Exception` 隔离（`logger.debug`），不影响其余符号；`NaN/inf/<=0` 有显式过滤；未关闭资源问题。
+- 无凭据泄露：token 全走环境变量，`.env` 被 `.gitignore` 排除。
+
+### 建议施工顺序
+
+H-1（跨进程锁协议，涉及 CLI/Bot 契约）→ H-2（yfinance timeout）→ H-3（前端串行轮询）→ M-1（目标日严格对齐，触及「不编造」红线，需与用户确认是否允许上一交易日 fallback）→ M-2/L-1（配置与边界清理）。每项均需补对应回归测试后再关闭。
+
+### 修复状态（2026-11-30 23:3x）
+
+| 项 | 状态 | commit | 验证 |
+|---|---|---|---|
+| H-1 | ✅ 已修 | `6148921` + `04fbdf6` | 新增 5 项**真实子进程**测试（cn↔us 并行 / both↔cn 双向阻塞 / 释放后可复用）；旧实现下其中 2 项确认失败，证明测试有效、bug 真实。main.py/bot 两个入口已传有效 region |
+| H-2 | ✅ 已修 | `c3c8213` | remaining 传入 `yf.download(timeout=)`（实测 yfinance 1.8.0 支持）+ bounded requests session；超时单独归类 `error=timeout`；4 项新测试含「阻塞传输在预算内返回」 |
+| H-3 | ✅ 已修 | `08eb8d1` | setInterval→串行 setTimeout + `{taskId,generation}` slot + unmount ref；2 项新 fake-timer 测试，旧实现在「卸载后泄漏」用例上泄漏 6 次 getStatus，新实现 1 次 |
+| M-2 | ✅ 已修 | `9dfe8ee` | 移除未注册 getattr，单一来源常量 `US_REVIEW_FETCH_TIMEOUT_SECONDS`；测试改为故意不设该属性，若实现回退读 config 即失败 |
+| L-1 | ✅ 已修 | `c39691c` | 预算解析移到循环外；非法字符串=不设链上限+原值透传（旧语义），数值字符串 `"30"` 正常启用预算；2 项新测试 |
+| M-1 | ⏸ 待决策 | — | 降级策略需用户确认（严格 as_of==target vs 允许上一交易日但 prompt 必须显式标注日期） |
+
+回归：后端 3066 passed（1 失败 `test_doctor_subprocess…zero_network_requests` 经 stash 基线对照为**既有环境问题**，非本批引入）；前端 1574 passed + tsc 干净 + bundle 已重建部署。
