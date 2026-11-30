@@ -2537,9 +2537,68 @@ class MainScheduleModeTestCase(unittest.TestCase):
             )
 
         self.assertEqual(result, "复盘结果")
-        acquire_lock.assert_called_once_with(config)
+        # H-1: the lock must be taken for the effective region, not the legacy
+        # global-only file, otherwise a CLI run can overlap an API per-region run.
+        acquire_lock.assert_called_once_with(config, unittest.mock.ANY)
+        self.assertEqual(acquire_lock.call_args.args[1], "cn")
         run_review.assert_called_once_with(config=config, send_notification=False)
         release_lock.assert_called_once_with(unittest.mock.ANY)
+
+    def test_run_market_review_with_shared_lock_prefers_override_region(self) -> None:
+        """H-1: 显式 override_region 必须优先于 config.market_review_region。"""
+        config = self._make_config(
+            trading_day_check_enabled=False,
+            market_review_enabled=True,
+            daily_market_context_enabled=True,
+            single_stock_notify=False,
+            merge_email_notification=False,
+            analysis_delay=0,
+            database_path=str(Path(self.temp_dir.name) / "stock_analysis.db"),
+        )
+        config.market_review_region = "cn"
+        run_review = MagicMock(return_value="美股复盘结果")
+
+        with patch("src.core.market_review_lock.try_acquire_market_review_lock", return_value=object()) as acquire_lock, \
+             patch("src.core.market_review_lock.release_market_review_lock"):
+            result = main._run_market_review_with_shared_lock(
+                config,
+                run_review,
+                send_notification=False,
+                override_region="us",
+            )
+
+        self.assertEqual(result, "美股复盘结果")
+        acquire_lock.assert_called_once_with(config, "us")
+        run_review.assert_called_once_with(
+            config=config, send_notification=False, override_region="us"
+        )
+
+    def test_run_market_review_with_shared_lock_skips_when_region_busy(self) -> None:
+        """H-1: 锁被占用时跳过，且不得调用复盘函数。"""
+        config = self._make_config(
+            trading_day_check_enabled=False,
+            market_review_enabled=True,
+            daily_market_context_enabled=True,
+            single_stock_notify=False,
+            merge_email_notification=False,
+            analysis_delay=0,
+            database_path=str(Path(self.temp_dir.name) / "stock_analysis.db"),
+        )
+        run_review = MagicMock()
+
+        with patch("src.core.market_review_lock.try_acquire_market_review_lock", return_value=None) as acquire_lock, \
+             patch("src.core.market_review_lock.release_market_review_lock") as release_lock:
+            result = main._run_market_review_with_shared_lock(
+                config,
+                run_review,
+                send_notification=False,
+                override_region="us",
+            )
+
+        self.assertIsNone(result)
+        acquire_lock.assert_called_once_with(config, "us")
+        run_review.assert_not_called()
+        release_lock.assert_not_called()
 
     def test_prime_daily_market_context_uses_ephemeral_service_for_multi_market_region(self) -> None:
         config = self._make_config(
