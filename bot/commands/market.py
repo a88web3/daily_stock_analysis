@@ -50,13 +50,16 @@ class MarketCommand(BotCommand):
     def execute(self, message: BotMessage, args: List[str]) -> BotResponse:
         """执行大盘复盘命令"""
         config = self._get_config()
-        lock_token = self._try_acquire_market_review_lock(config)
+        # H-1: acquire the lock for the *effective* region so a bot-triggered
+        # run cannot overlap an API run of the same market across processes.
+        override_region = self._compute_market_review_override_region(config)
+        lock_token = self._try_acquire_market_review_lock(config, override_region)
         if lock_token is None:
             return BotResponse.markdown_response("⚠️ 大盘复盘正在执行中，请稍后再试。")
 
         thread = threading.Thread(
             target=self._run_market_review,
-            args=(message, config, lock_token),
+            args=(message, config, lock_token, override_region),
             daemon=True,
         )
         try:
@@ -85,9 +88,9 @@ class MarketCommand(BotCommand):
         from src.config import get_config
         return get_config()
 
-    def _try_acquire_market_review_lock(self, config):
+    def _try_acquire_market_review_lock(self, config, region=None):
         from src.core.market_review_lock import try_acquire_market_review_lock
-        return try_acquire_market_review_lock(config)
+        return try_acquire_market_review_lock(config, region)
 
     def _release_market_review_lock(self, lock_token: Optional[Any]) -> None:
         from src.core.market_review_lock import release_market_review_lock
@@ -117,10 +120,14 @@ class MarketCommand(BotCommand):
         message: BotMessage,
         config,
         lock_token: Optional[Any],
+        override_region: Optional[str] = None,
     ) -> None:
         """后台执行大盘复盘"""
         try:
-            override_region = self._compute_market_review_override_region(config)
+            if override_region is None and not getattr(config, "trading_day_check_enabled", True):
+                override_region = None
+            elif override_region is None:
+                override_region = self._compute_market_review_override_region(config)
             if override_region == "":
                 from src.notification import NotificationService
                 notifier = NotificationService(source_message=message)

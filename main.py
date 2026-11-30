@@ -615,13 +615,23 @@ def _run_market_review_with_shared_lock(
     **kwargs: Any,
 ) -> Any:
     from src.core.market_review_lock import (
+        _region_lock_key,
         release_market_review_lock,
         try_acquire_market_review_lock,
     )
 
-    lock_token = try_acquire_market_review_lock(config)
+    # H-1: the lock must use the same effective region the run will actually
+    # write, otherwise CLI runs would always take the global file lock and
+    # could overlap an API per-region run for the same market.
+    lock_region = kwargs.get("override_region")
+    if lock_region is None:
+        lock_region = getattr(config, "market_review_region", "cn") or "cn"
+    lock_token = try_acquire_market_review_lock(config, lock_region)
     if lock_token is None:
-        logger.warning("Market review is already running, skipping this market review")
+        logger.warning(
+            "Market review is already running for region %r, skipping this market review",
+            _region_lock_key(lock_region) or "all",
+        )
         return None
 
     try:
