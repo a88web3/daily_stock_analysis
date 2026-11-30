@@ -160,3 +160,63 @@ def test_timeout_budget_marks_remaining_symbols():
         data = fetcher.fetch(target)
     assert bd.called
     assert all(item.status == "error" for item in data.items.values())
+
+
+# ---- H-2: the budget must actually bound the yfinance network call ----
+
+
+def test_batch_download_passes_remaining_budget_to_yfinance():
+    """H-2: 剩余预算必须传给 yf.download(timeout=)，而不是只做前置检查。"""
+    captured: dict = {}
+
+    def _fake_download(symbols, **kwargs):
+        captured["symbols"] = symbols
+        captured["kwargs"] = kwargs
+        return _batch_frame({"^GSPC": [("2026-11-27", 100.0)]})
+
+    with patch("yfinance.download", _fake_download), patch.object(
+        usm, "_download_supports_timeout", return_value=True
+    ), patch.object(usm, "_bounded_session", return_value=None):
+        usm._batch_download(["^GSPC"], deadline=usm.time.monotonic() + 12.0)
+
+    assert "timeout" in captured["kwargs"], "yf.download 未收到 timeout 参数"
+    assert 0 < captured["kwargs"]["timeout"] <= 12.0
+
+
+def test_batch_download_raises_budget_exhausted_when_deadline_passed():
+    """H-2: 预算已耗尽时不应发起网络请求，而是抛可分类的 DownloadBudgetExhausted。"""
+    with patch("yfinance.download") as download:
+        with pytest.raises(usm.DownloadBudgetExhausted):
+            usm._batch_download(["^GSPC"], deadline=usm.time.monotonic() - 1.0)
+    download.assert_not_called()
+
+
+def test_batch_download_timeout_is_classified_as_timeout():
+    """H-2: 网络超时 → error=timeout + 专属 limitation，不与 no_data 混淆。"""
+    target = date(2026, 11, 27)
+    fetcher = UsMarketReviewFetcher(timeout_seconds=5.0)
+    with patch.object(usm, "_batch_download", side_effect=usm.DownloadBudgetExhausted("timed out")):
+        data = fetcher.fetch(target)
+
+    assert all(item.status == "error" and item.error == "timeout" for item in data.items.values())
+    assert "us_batch_download_timeout" in data.limitations
+    assert "us_batch_download_failed" not in data.limitations
+
+
+def test_batch_download_respects_wall_clock_with_blocking_transport():
+    """H-2: 底层阻塞时，真实网络路径在预算内返回（不无限等待）。"""
+    import time as _time
+
+    def _slow_download(symbols, **kwargs):
+        # 模拟底层 HTTP 遵守 timeout：睡到 timeout 后抛超时
+        _time.sleep(kwargs.get("timeout", 0.5))
+        raise TimeoutError("read timed out")
+
+    started = _time.monotonic()
+    with patch("yfinance.download", _slow_download), patch.object(
+        usm, "_download_supports_timeout", return_value=True
+    ), patch.object(usm, "_bounded_session", return_value=None):
+        with pytest.raises(usm.DownloadBudgetExhausted):
+            usm._batch_download(["^GSPC"], deadline=_time.monotonic() + 0.6)
+    elapsed = _time.monotonic() - started
+    assert elapsed < 3.0, f"预算未生效，耗时 {elapsed:.2f}s"

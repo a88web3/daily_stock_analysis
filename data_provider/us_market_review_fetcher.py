@@ -32,6 +32,11 @@ from data_provider.cross_asset_fetcher import (
 
 logger = logging.getLogger(__name__)
 
+# M-2: single source of truth for the batch-download wall-clock budget.
+# The fetcher and MarketAnalyzer both use this; it is deliberately an internal
+# constant (not a Config/env knob) until there is a real need to tune it.
+US_REVIEW_FETCH_TIMEOUT_SECONDS = 15.0
+
 # 分组定义：key -> (yfinance 符号, 中文展示名)。符号均已实测可取（2026-11-30）。
 US_INDEX_SYMBOLS: Dict[str, Tuple[str, str]] = {
     "SPX": ("^GSPC", "标普500"),
@@ -152,24 +157,93 @@ def _all_symbols() -> Dict[str, Tuple[str, Tuple[str, str]]]:
 
 
 def _batch_download(symbols: Sequence[str], *, deadline: float) -> Optional[Any]:
-    """一次批量下载所有符号的近 10 日日线；超时返回 None（调用方标 timeout）。"""
+    """一次批量下载所有符号的近 10 日日线。
+
+    H-2: ``deadline`` 必须真正约束网络 I/O，否则网络卡死/代理异常时主复盘会
+    远超预算（fail-open 只能在请求返回之后才发生）。这里把剩余时间同时用于
+    ``yfinance`` 的 ``timeout`` 与 ``requests`` 会话默认超时；超时抛
+    :class:`DownloadBudgetExhausted` 由调用方归类为 ``timeout``。
+    """
     if not symbols:
         return None
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        return None
+        raise DownloadBudgetExhausted("no budget left before download")
     import yfinance as yf
 
     # period=10d 足够算出「目标日 vs 前一交易日」的涨跌；group_by 保持列可寻址。
-    return yf.download(
-        list(symbols),
-        period="10d",
-        interval="1d",
-        group_by="column",
-        auto_adjust=False,
-        progress=False,
-        threads=True,
-    )
+    kwargs = {
+        "period": "10d",
+        "interval": "1d",
+        "group_by": "column",
+        "auto_adjust": False,
+        "progress": False,
+        "threads": True,
+    }
+    # yfinance 的 timeout= 在不支持的旧版本上会因未知关键字直接报错，
+    # 因此做一次能力探测而不是假定。
+    if _download_supports_timeout(yf):
+        kwargs["timeout"] = max(0.5, remaining)
+
+    session = _bounded_session(remaining)
+    try:
+        if session is not None:
+            return yf.download(list(symbols), session=session, **kwargs)
+        return yf.download(list(symbols), **kwargs)
+    except Exception as exc:  # noqa: BLE001 - 交由调用方分类
+        if _is_timeout_error(exc):
+            raise DownloadBudgetExhausted(str(exc)) from exc
+        raise
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001 - 关闭失败不影响结果
+                pass
+
+
+def _download_supports_timeout(yf_module: Any) -> bool:
+    try:
+        import inspect
+
+        return "timeout" in inspect.signature(yf_module.download).parameters
+    except (TypeError, ValueError):  # pragma: no cover - 签名不可内省
+        return False
+
+
+def _bounded_session(remaining: float) -> Any:
+    """构造带默认超时的 requests 会话，让底层 HTTP 也受预算约束。"""
+    try:
+        import requests
+    except ImportError:  # pragma: no cover - requests 是 yfinance 的硬依赖
+        return None
+
+    session = requests.Session()
+
+    def _apply_timeout(request: Any, **_kwargs: Any) -> Any:
+        if request.timeout is None:
+            request.timeout = max(0.5, remaining)
+        return request
+
+    session.hooks.setdefault("pre_request", []).append(_apply_timeout)
+    return session
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError,)):
+        return True
+    try:
+        import requests
+    except ImportError:  # pragma: no cover
+        requests = None  # type: ignore[assignment]
+    if requests is not None and isinstance(exc, requests.exceptions.Timeout):
+        return True
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return any(marker in text for marker in ("timeout", "timed out", "read timed out"))
+
+
+class DownloadBudgetExhausted(Exception):
+    """Raised when the yfinance batch download cannot finish within the budget."""
 
 
 def _extract_series(
@@ -210,7 +284,12 @@ def _extract_series(
 class UsMarketReviewFetcher:
     """采集美股大盘复盘所需行情。fail-open：任何异常都降级为带标注的空数据包。"""
 
-    def __init__(self, *, timeout_seconds: float = 15.0, stale_days: int = 4) -> None:
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = US_REVIEW_FETCH_TIMEOUT_SECONDS,
+        stale_days: int = 4,
+    ) -> None:
         self._timeout = float(timeout_seconds)
         self._stale_days = int(stale_days)
 
@@ -221,13 +300,22 @@ class UsMarketReviewFetcher:
         deadline = time.monotonic() + self._timeout
 
         data = None
+        timed_out = False
         try:
             data = _batch_download(unique_symbols, deadline=deadline)
+        except DownloadBudgetExhausted as exc:
+            timed_out = True
+            logger.warning("[UsReviewData] batch download exceeded %.1fs budget: %s", self._timeout, exc)
         except Exception as exc:  # noqa: BLE001 - 批量下载失败整体降级
             logger.warning("[UsReviewData] batch download failed: %s", exc)
 
         result = UsMarketReviewData(trade_date=target.isoformat())
-        if data is None:
+        if data is None and timed_out:
+            result.limitations.append("us_batch_download_timeout")
+            result.source_errors.append(
+                f"yfinance batch download exceeded {self._timeout:.1f}s budget"
+            )
+        elif data is None:
             result.limitations.append("us_batch_download_failed")
             result.source_errors.append("yfinance batch download returned no data")
 
@@ -235,7 +323,7 @@ class UsMarketReviewFetcher:
             item = UsReviewItem(key=key, symbol=symbol, name=name, group=group)
             if data is None:
                 item.status = "error"
-                item.error = "no_data"
+                item.error = "timeout" if timed_out else "no_data"
             else:
                 series = _extract_series(data, symbol, target)
                 if series is None:
