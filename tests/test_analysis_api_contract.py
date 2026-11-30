@@ -577,7 +577,9 @@ class AnalysisApiContractTestCase(unittest.TestCase):
         self.assertEqual(response.task_id, "market-task-manual")
         get_open_markets_today.assert_not_called()
         compute_effective_region.assert_not_called()
-        acquire.assert_called_once_with(config)
+        # DSA-26: lock is now region-scoped so cn/us reviews can run in parallel;
+        # the endpoint passes effective_region (config default "cn" here).
+        acquire.assert_called_once_with(config, "cn")
         task_queue.submit_background_task.assert_called_once()
 
     def test_run_market_review_background_uses_configured_pipeline(self) -> None:

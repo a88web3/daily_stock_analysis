@@ -27,7 +27,7 @@ from src.report_language import normalize_report_language
 from src.search_service import SearchService
 from src.core.market_profile import get_profile, MarketProfile
 from src.core.market_strategy import get_market_strategy_blueprint
-from src.core.trading_calendar import get_market_now
+from src.core.trading_calendar import get_effective_trading_date, get_market_now
 from src.llm.backend_registry import (
     LOCAL_CLI_GENERATION_BACKEND_IDS,
     LITELLM_BACKEND_ID,
@@ -269,6 +269,9 @@ class MarketAnalyzer:
         self.region = region if region in ("cn", "us", "hk", "jp", "kr", "tw") else "cn"
         self.profile: MarketProfile = get_profile(self.region)
         self.strategy = get_market_strategy_blueprint(self.region)
+        # DSA-26: 美股大盘复盘专属数据（指数/ETF/宏观/行业），仅 region=us 时采集。
+        # 挂在实例字段而非共享 MarketOverview，保证 A 股等其他 region 路径零改动。
+        self._us_review_data = None
 
     def _log_context(self) -> str:
         return f"component=market_review region={self.region}"
@@ -703,8 +706,15 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         Returns:
             MarketOverview: 市场概览数据对象
         """
-        now = get_market_now("tw") if self.region == "tw" else datetime.now()
-        today = now.strftime('%Y-%m-%d')
+        # DSA-26: 美股按美东时区 + 夏令时 + 节假日解析有效交易日（exchange_calendars
+        # XNYS 已处理 DST/holiday），使复盘锚定到“最近一个已完成交易日”而非执行时刻。
+        if self.region == "us":
+            us_trade_date = get_effective_trading_date("us")
+            today = us_trade_date.strftime('%Y-%m-%d')
+        elif self.region == "tw":
+            today = get_market_now("tw").strftime('%Y-%m-%d')
+        else:
+            today = datetime.now().strftime('%Y-%m-%d')
         overview = MarketOverview(date=today)
         
         # 1. 获取主要指数行情（按 region 切换 A 股/美股）
@@ -718,11 +728,45 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         if self.profile.has_sector_rankings:
             self._get_sector_rankings(overview)
             self._get_concept_rankings(overview)
-        
-        # 4. 获取北向资金（可选）
+
+        # 4. DSA-26: 美股大盘复盘专属数据（指数补 NDX / 科技半导体 / 杠杆 ETF /
+        #    宏观 / 行业轮动）。仅 region=us 采集，缺失标注不编造，预算内完成。
+        if self.region == "us":
+            self._collect_us_review_data(overview.date)
+
+        # 5. 获取北向资金（可选）
         # self._get_north_flow(overview)
         
         return overview
+
+    def _collect_us_review_data(self, trade_date_iso: str) -> None:
+        """采集美股大盘复盘专属数据（fail-open：异常只降级不阻断复盘）。"""
+        try:
+            from data_provider.us_market_review_fetcher import UsMarketReviewFetcher
+
+            try:
+                trade_date = datetime.strptime(trade_date_iso, '%Y-%m-%d').date()
+            except (TypeError, ValueError):
+                trade_date = None
+            timeout = float(
+                getattr(self.config, "us_market_review_fetch_timeout_seconds", 15.0) or 15.0
+            )
+            fetcher = UsMarketReviewFetcher(timeout_seconds=timeout)
+            self._us_review_data = fetcher.fetch(trade_date)
+            logger.info(
+                "[Market] %s action=collect_us_data status=success ok=%d missing=%d trade_date=%s",
+                self._log_context(),
+                self._us_review_data.ok_count,
+                self._us_review_data.missing_count,
+                self._us_review_data.trade_date,
+            )
+        except Exception as exc:  # noqa: BLE001 - 复盘必须在数据缺失时降级继续
+            self._us_review_data = None
+            logger.warning(
+                "[Market] %s action=collect_us_data status=failed error=%s",
+                self._log_context(),
+                exc,
+            )
 
     
     def _get_main_indices(self) -> List[MarketIndex]:
@@ -2270,6 +2314,83 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         add_section("风险提示", "（列出需要关注的风险点；最后补充“建议仅供参考，不构成投资建议”。）")
         return "\n\n".join(sections)
 
+    def _build_us_review_block(self, review_language: str) -> str:
+        """DSA-26: 把美股复盘专属数据格式化为紧凑 prompt 区块。
+
+        - 仅 region=us 且有数据时返回非空；其他情况返回空串（prompt 结构不变）。
+        - 每行：名称(符号): 现值 (±涨跌幅%) [as_of]；缺失显式标注，绝不编造。
+        - 宏观事件（FOMC/CPI/PCE/就业）与市场广度无行情源 → 以 limitation 明示，
+          要求模型据 news 定性判断、不得杜撰具体数值。
+        """
+        data = getattr(self, "_us_review_data", None)
+        if self.region != "us" or data is None:
+            return ""
+
+        en = review_language == "en"
+        group_labels = {
+            "indices": ("US Market Depth — Indices", "美股纵深 · 主要指数"),
+            "tech_semi": ("Tech & Semiconductors", "科技与半导体"),
+            "leveraged": ("Leveraged ETFs (direction gauge)", "杠杆 ETF（多空情绪计）"),
+            "macro": ("Macro Backdrop (DXY / yields / gold / oil)", "宏观背景（美元/利率/黄金/原油）"),
+            "sector": ("Sector Rotation (SPDR ETFs)", "行业轮动（SPDR 行业 ETF）"),
+        }
+
+        def fmt_value(item) -> str:
+            if item.status != "ok" or item.value is None:
+                reason = "unavailable" if en else "数据缺失"
+                if item.stale:
+                    reason = f"stale {item.as_of}" if en else f"数据过期({item.as_of})"
+                return f"- {item.name}({item.key}): {reason}"
+            sign = "+" if (item.change_pct or 0) > 0 else ""
+            chg = f"{sign}{item.change_pct:.2f}%" if item.change_pct is not None else "n/a"
+            stale = " ⚠stale" if item.stale else ""
+            val = item.value
+            # 收益率类保留 2 位小数即可，点位/价格保留 2 位
+            val_text = f"{val:.2f}" if val < 100000 else f"{val:,.0f}"
+            return f"- {item.name}({item.key}): {val_text} ({chg}){stale}"
+
+        lines: List[str] = []
+        title = "## US Market Review Data (real fetched quotes)" if en else "## 美股复盘数据（真实抓取行情）"
+        lines.append(title)
+        for group in ("indices", "tech_semi", "leveraged", "macro", "sector"):
+            items = data.items_of(group)
+            if not items:
+                continue
+            label = group_labels.get(group, (group, group))[0 if en else 1]
+            lines.append(f"\n### {label}")
+            for item in items:
+                lines.append(fmt_value(item))
+
+        # 数据边界：宏观事件 + 市场广度缺口（来自采集器 limitation）
+        limits_title = "### Data Limits (do not fabricate)" if en else "### 数据边界（禁止编造）"
+        limit_lines = []
+        if en:
+            limit_lines.append(
+                "- Fed/FOMC/CPI/PCE/employment are EVENT data with no free quote source; "
+                "infer qualitatively from news only and never invent specific figures."
+            )
+            limit_lines.append(
+                "- Market breadth (advance/decline, new highs/lows) has no free full-market feed; "
+                "use index/sector-ETF dispersion as a proxy and do not state fabricated counts."
+            )
+            if data.missing_count:
+                limit_lines.append(
+                    f"- {data.missing_count} symbol(s) returned no data and are marked unavailable above."
+                )
+        else:
+            limit_lines.append(
+                "- 美联储/FOMC/CPI/PCE/就业属事件类数据，无免费行情源；仅据新闻定性判断，不得编造具体数值。"
+            )
+            limit_lines.append(
+                "- 市场广度（涨跌家数/新高新低）无免费全市场数据；以指数与行业 ETF 涨跌结构作代理，不得杜撰家数。"
+            )
+            if data.missing_count:
+                limit_lines.append(f"- 上述有 {data.missing_count} 个标的无数据，已标注“数据缺失”。")
+        lines.append(f"\n{limits_title}")
+        lines.extend(limit_lines)
+
+        return "\n".join(lines)
+
     def _build_review_prompt(self, overview: MarketOverview, news: List) -> str:
         """构建复盘报告 Prompt"""
         review_language = self._get_review_language()
@@ -2308,6 +2429,9 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         stats_block = ""
         sector_block = ""
         data_limits_block = ""
+        # DSA-26: 仅美股复盘注入专属数据块（指数补 NDX / 科技半导体 / 杠杆 ETF /
+        # 宏观 / 行业轮动 + 缺失标注）。其他 region 恒为空串，prompt 结构不变。
+        us_review_block = self._build_us_review_block(review_language)
         if review_language == "en":
             if self.profile.has_market_stats:
                 stats_block = f"""## Market Breadth
@@ -2430,6 +2554,8 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
 
 {sector_block}
 
+{us_review_block}
+
 {data_limits_block}
 
 ## Market News
@@ -2484,6 +2610,8 @@ Output the report content directly, no extra commentary.
 {stats_block}
 
 {sector_block}
+
+{us_review_block}
 
 {data_limits_block}
 
