@@ -61,6 +61,14 @@ const MARKET_REVIEW_REGION_KEYS: readonly MarketReviewRegionKey[] = ['cn', 'us']
 const INITIAL_SUBMITTING_BY_REGION: Record<MarketReviewRegionKey, boolean> = { cn: false, us: false };
 const INITIAL_NOTICE_BY_REGION: Record<MarketReviewRegionKey, MarketReviewNotice> = { cn: null, us: null };
 
+// DSA-27: 大盘复盘轮询预算。后端一次复盘实测 ≈11 分钟（Studio 端模型单次推理 100s+，
+// 偶尔走 fallback），旧的「120 次 × 2s = 240s」固定次数上限会把正常任务误判为超时。
+// 改为按「无进展时长」与「绝对上限」双阈值判断：只要任务仍在推进就一直等，
+// 真正卡死（状态长时间不变）或触到天花板时才提示超时，由用户去任务/历史里查。
+const POLL_STALL_MS = 5 * 60 * 1000;
+const POLL_HARD_CEILING_MS = 45 * 60 * 1000;
+const POLL_MAX_NETWORK_FAILURES = 15;
+
 type RunFlowDrawerState =
   | { open: false }
   | { open: true; source: RunFlowSnapshotSource; title: string };
@@ -331,10 +339,29 @@ const HomePage: React.FC = () => {
   // 用 {taskId, generation, timer} 替代裸 timer id：
   // - 串行 setTimeout（而非 setInterval）避免异步 poll 重叠、旧响应覆盖新终态；
   // - generation 让 cleanup / 换任务后的迟到响应被丢弃，不再 setState 到已卸载组件。
-  type PollSlot = { taskId: string | null; generation: number; timer: number | null };
+  // DSA-27: `startedAt`/`networkFailures` 用于「长时间无进展」判定。后端一次美股复盘
+  // 实测约 11 分钟（Studio 模型单次推理 100s+，偶有 fallback），固定 120 次 × 2s = 240s
+  // 的轮询预算必然误报「已超时」。改为：只在确实长时间没有任何进展时放弃，正常耗时
+  // 由后端状态与外部硬上限兜底。
+  type PollSlot = {
+    taskId: string | null;
+    generation: number;
+    timer: number | null;
+    startedAt: number;
+    lastProgressAt: number;
+    networkFailures: number;
+  };
+  const createPollSlot = (generation: number): PollSlot => ({
+    taskId: null,
+    generation,
+    timer: null,
+    startedAt: 0,
+    lastProgressAt: 0,
+    networkFailures: 0,
+  });
   const marketReviewPollSlots = useRef<Record<MarketReviewRegionKey, PollSlot>>({
-    cn: { taskId: null, generation: 0, timer: null },
-    us: { taskId: null, generation: 0, timer: null },
+    cn: createPollSlot(0),
+    us: createPollSlot(0),
   });
   // H-3: set on unmount so any in-flight poll() resuming after teardown is dropped
   // instead of calling setState on an unmounted component.
@@ -356,7 +383,7 @@ const HomePage: React.FC = () => {
         window.clearTimeout(slot.timer);
       }
       // Bump generation so any in-flight poll() for the old task is ignored.
-      slots[key] = { taskId: null, generation: slot.generation + 1, timer: null };
+      slots[key] = createPollSlot(slot.generation + 1);
     });
   }, []);
 
@@ -1010,13 +1037,17 @@ const HomePage: React.FC = () => {
     async (taskId: string, region: MarketReviewRegionKey) => {
       stopMarketReviewPolling(region);
 
-      const maxAttempts = 120;
       const intervalMs = 2000;
-      let attempts = 0;
+      const now = (): number => Date.now();
 
       // Claim the slot for this task; the generation guards every async resume.
       const generation = marketReviewPollSlots.current[region].generation;
-      marketReviewPollSlots.current[region] = { taskId, generation, timer: null };
+      marketReviewPollSlots.current[region] = {
+        ...createPollSlot(generation),
+        taskId,
+        startedAt: now(),
+        lastProgressAt: now(),
+      };
       const isCurrent = (): boolean => {
         // Component unmounted, or a newer task/stop superseded this poll.
         if (homePageUnmountedRef.current) {
@@ -1025,6 +1056,18 @@ const HomePage: React.FC = () => {
         const slot = marketReviewPollSlots.current[region];
         return slot.generation === generation && slot.taskId === taskId;
       };
+
+      // DSA-27: give up only on a genuinely stalled task, not on a long one.
+      // - no progress (no status change / no new progress value) for
+      //   POLL_STALL_MS  -> 超时提示
+      // - an absolute ceiling far above the observed ~11min worst case, so a
+      //   pathological run still frees the timer.
+      // - consecutive network errors are counted separately so a flaky network
+      //   cannot masquerade as "task finished".
+      const shouldStall = (slot: PollSlot): boolean => now() - slot.lastProgressAt > POLL_STALL_MS;
+      const shouldGiveUp = (slot: PollSlot): boolean =>
+        now() - slot.startedAt > POLL_HARD_CEILING_MS;
+      const shouldAbortNetwork = (slot: PollSlot): boolean => slot.networkFailures >= POLL_MAX_NETWORK_FAILURES;
 
       const scheduleNext = (): void => {
         if (!isCurrent()) {
@@ -1043,6 +1086,16 @@ const HomePage: React.FC = () => {
         stopMarketReviewPolling(region);
       };
 
+      const reportTimeout = (): void => {
+        finish();
+        setRegionNotice(region, {
+          variant: 'danger',
+          title: t('home.marketReviewTimeout'),
+          message: t('home.marketReviewTimeoutMessage'),
+        });
+        scrollMarketReviewFeedbackIntoView();
+      };
+
       // Serial polling: the next tick is only scheduled after this one settles,
       // so a slow `getStatus()` can never overlap a newer one.
       const runPoll = async (): Promise<void> => {
@@ -1050,21 +1103,11 @@ const HomePage: React.FC = () => {
           return;
         }
 
-        if (attempts >= maxAttempts) {
-          if (!isCurrent()) {
-            return;
-          }
-          finish();
-          setRegionNotice(region, {
-            variant: 'danger',
-            title: t('home.marketReviewTimeout'),
-            message: t('home.marketReviewTimeoutMessage'),
-          });
-          scrollMarketReviewFeedbackIntoView();
+        const slot = marketReviewPollSlots.current[region];
+        if (shouldStall(slot) || shouldGiveUp(slot)) {
+          reportTimeout();
           return;
         }
-
-        attempts += 1;
 
         try {
           const status = await analysisApi.getStatus(taskId);
@@ -1073,7 +1116,11 @@ const HomePage: React.FC = () => {
           if (!isCurrent()) {
             return;
           }
+          const current = marketReviewPollSlots.current[region];
+          // Any answered poll proves the backend is alive and reachable.
+          current.networkFailures = 0;
           if (status.status === 'pending' || status.status === 'processing') {
+            current.lastProgressAt = now();
             // 进行中：只更新本市场的进度通知；不清空共享报告视图，
             // 避免并行时把另一市场刚完成的报告清掉。
             const progress = typeof status.progress === 'number'
@@ -1145,8 +1192,13 @@ const HomePage: React.FC = () => {
           if (!isCurrent()) {
             return;
           }
-          const parsed = getParsedApiError(err);
-          if (attempts >= maxAttempts) {
+          const current = marketReviewPollSlots.current[region];
+          current.networkFailures += 1;
+          // DSA-27: a transient API error is not the same as a finished task —
+          // retry until the consecutive-failure budget runs out, and never let
+          // network noise reset the stall clock (lastProgressAt is untouched).
+          if (shouldAbortNetwork(current) || shouldStall(current) || shouldGiveUp(current)) {
+            const parsed = getParsedApiError(err);
             stopMarketReviewPolling(region);
             setRegionError(region, parsed);
             setRegionNotice(region, null);

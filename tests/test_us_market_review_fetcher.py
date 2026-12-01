@@ -105,6 +105,62 @@ def test_only_future_bars_yields_not_supported():
     assert data.items["SPX"].status == "not_supported"
 
 
+def test_earlier_session_bar_is_stale_and_counted():
+    """M-1 方案2：目标日无 bar（如周末/节假日）时允许回退到上一交易日，
+    但 stale 必须精确表示「不是目标日」，且计入 stale_count 供 prompt 汇总。"""
+    # 目标日 2026-11-28 是周六，最近的真实收盘是 11-27（周五）。
+    target = date(2026, 11, 28)
+    frame = _batch_frame({
+        "^GSPC": [("2026-11-26", 7180.0), ("2026-11-27", 7297.49)],
+        "^VIX": [("2026-11-26", 26.8), ("2026-11-27", 23.81)],
+    })
+    fetcher = UsMarketReviewFetcher(timeout_seconds=5.0)
+    with patch.object(usm, "_batch_download", return_value=frame):
+        data = fetcher.fetch(target)
+
+    spx = data.items["SPX"]
+    assert spx.status == "ok"
+    assert spx.value == pytest.approx(7297.49, abs=0.01)
+    # 关键：仍保留真实日期，绝不伪装成 11-28 的收盘
+    assert spx.as_of == "2026-11-27"
+    assert spx.stale is True
+    assert data.ok_count == 2
+    assert data.stale_count == 2
+    assert data.to_safe_dict()["stale_count"] == 2
+
+
+def test_stale_is_exact_target_match_not_a_grace_window():
+    """旧实现有 4 天宽限期（age > stale_days 才算 stale），会让「1 天前的 bar」
+    冒充目标日数据。新语义：as_of != target 一律 stale，哪怕只差 1 天。"""
+    target = date(2026, 11, 27)
+    frame = _batch_frame({
+        "^GSPC": [("2026-11-25", 7150.0), ("2026-11-26", 7180.0)],
+        "^NDX": [("2026-11-26", 26000.0), ("2026-11-27", 26726.39)],
+    })
+    fetcher = UsMarketReviewFetcher(timeout_seconds=5.0)
+    with patch.object(usm, "_batch_download", return_value=frame):
+        data = fetcher.fetch(target)
+
+    # 只有 11-26 的 bar：差 1 天，旧实现会认为「新鲜」，新实现必须标 stale。
+    assert data.items["SPX"].stale is True
+    assert data.items["SPX"].as_of == "2026-11-26"
+    # 真正对齐目标日的标的不得被误标
+    assert data.items["NDX"].stale is False
+    assert data.items["NDX"].as_of == "2026-11-27"
+    assert data.stale_count == 1
+
+
+def test_aligned_bar_is_not_stale():
+    """回归保护：正常交易日全部对齐时 stale_count 必须为 0，prompt 不出现降级标注。"""
+    target = date(2026, 11, 27)
+    frame = _batch_frame({"^GSPC": [("2026-11-26", 7180.0), ("2026-11-27", 7297.49)]})
+    fetcher = UsMarketReviewFetcher(timeout_seconds=5.0)
+    with patch.object(usm, "_batch_download", return_value=frame):
+        data = fetcher.fetch(target)
+    assert data.items["SPX"].stale is False
+    assert data.stale_count == 0
+
+
 def test_batch_download_failure_is_fail_open():
     target = date(2026, 11, 27)
     fetcher = UsMarketReviewFetcher(timeout_seconds=5.0)

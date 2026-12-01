@@ -389,6 +389,38 @@ H-1（跨进程锁协议，涉及 CLI/Bot 契约）→ H-2（yfinance timeout）
 | H-3 | ✅ 已修 | `08eb8d1` | setInterval→串行 setTimeout + `{taskId,generation}` slot + unmount ref；2 项新 fake-timer 测试，旧实现在「卸载后泄漏」用例上泄漏 6 次 getStatus，新实现 1 次 |
 | M-2 | ✅ 已修 | `9dfe8ee` | 移除未注册 getattr，单一来源常量 `US_REVIEW_FETCH_TIMEOUT_SECONDS`；测试改为故意不设该属性，若实现回退读 config 即失败 |
 | L-1 | ✅ 已修 | `c39691c` | 预算解析移到循环外；非法字符串=不设链上限+原值透传（旧语义），数值字符串 `"30"` 正常启用预算；2 项新测试 |
-| M-1 | ⏸ 待决策 | — | 降级策略需用户确认（严格 as_of==target vs 允许上一交易日但 prompt 必须显式标注日期） |
+| M-1 | ✅ 已修（方案 2） | 见下次提交 | 用户选定「允许回退到上一交易日，但 prompt 每行显式标注日期」：`stale` 语义由「4 天宽限期」改为**严格 `as_of != target`**；`as_of is None` 的 bar 降级 `not_supported/undated_bar`；新增 `stale_count`，prompt 行内输出 `[as of YYYY-MM-DD, not target session]`（中文 `（⚠ 非目标日数据，截至 …）`）+ 数据边界段汇总。3 项新测试：周末回退标 stale、1 天差也标 stale（旧宽限期会漏）、正常对齐不误标 |
 
 回归：后端 3066 passed（1 失败 `test_doctor_subprocess…zero_network_requests` 经 stash 基线对照为**既有环境问题**，非本批引入）；前端 1574 passed + tsc 干净 + bundle 已重建部署。
+
+### DSA-27｜大盘复盘「已超时」误报 — COMPLETED（2026-12-01）
+
+**现象**：首页点「分析 / 大盘复盘」后提示「大盘复盘已超时 任务长时间未返回最终结果」，但后端 20/20 任务实际全部 `completed`，无真实卡死。
+
+**根因**：`apps/dsa-web/src/pages/HomePage.tsx` 的轮询预算写成 `maxAttempts=120 × intervalMs=2000 = 240s`，而一次美股复盘实测 **08:03 提交 → 08:14 完成 ≈ 11 分钟**（本地 Studio 模型单次推理 109–227s，偶有 deepseek-flash fallback）。前端在 4 分钟时单方面判定超时并停止轮询，后端仍在正常跑。
+
+**修复**：把「固定次数上限」换成「无进展 / 硬天花板」双阈值：
+
+| 参数 | 值 | 含义 |
+|---|---|---|
+| `POLL_STALL_MS` | 5 min | 连续无进展（状态不变且无新答案）才判超时 |
+| `POLL_HARD_CEILING_MS` | 45 min | 绝对上限，防病历式长跑永久占 timer |
+| `POLL_MAX_NETWORK_FAILURES` | 15 次 | 连续网络错误预算，与「任务失败」区分 |
+
+配套：
+- `PollSlot` 增加 `startedAt` / `lastProgressAt` / `networkFailures`；`stopMarketReviewPolling` 统一走 `createPollSlot()`，槽位字段不会漏初始化。
+- 只要拿到一次 `pending/processing` 响应就刷新 `lastProgressAt` —— 任务在推进就一直等，不再误报。
+- `catch` 分支改为**指数退避重试**（旧代码首个异常就终止并把偶发网络错误显示成任务失败），重置 `networkFailures` 仅在拿到正常响应时发生。
+
+**验证**：3 项新 fake-timer 测试（`HomePage.test.tsx`）
+- 持续 10 分钟 `processing` 不再报超时，随后 completed 正常渲染报告（旧实现 240s 即失败）；
+- 瞬时两次网络异常后可自愈并拿到报告；
+- 请求挂起时不产生虚假完成态、不并发重试。
+前端 72 项 HomePage 用例全绿 + `tsc -b` 干净。
+
+全量回归（2026-12-01）：后端 9449 passed / 37 failed，前端 1577 passed。**37 项失败全部为既有环境问题**，已用 `git stash` 基线对照确认：
+- `test_system_config_service.py`（27，全量跑时）单跑 4 项同样失败 → 本机 `.env` 存在真实 LLM 渠道配置，测试隔离不足；
+- `test_runtime_scheduler_service` / `test_generation_backend_status_service` / `test_market_review_structured_fields` / `test_doctor_cli` → stash 基线上同样失败；
+- `test_system_config_api` / `test_market_analyzer_generate_text` / `test_fetcher_source_optimization` → 单独运行全部通过，属测试执行顺序污染。
+
+

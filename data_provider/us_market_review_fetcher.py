@@ -125,6 +125,8 @@ class UsMarketReviewData:
     group_order: List[str] = field(default_factory=lambda: list(US_REVIEW_GROUPS))
     ok_count: int = 0
     missing_count: int = 0
+    # M-1: ok items whose bar is an earlier session than the target date.
+    stale_count: int = 0
     limitations: List[str] = field(default_factory=list)
     source_errors: List[str] = field(default_factory=list)
 
@@ -137,6 +139,7 @@ class UsMarketReviewData:
             "trade_date": self.trade_date,
             "ok_count": self.ok_count,
             "missing_count": self.missing_count,
+            "stale_count": self.stale_count,
             "limitations": list(self.limitations),
             "groups": {
                 group: [it.to_dict() for it in self.items_of(group)]
@@ -288,10 +291,8 @@ class UsMarketReviewFetcher:
         self,
         *,
         timeout_seconds: float = US_REVIEW_FETCH_TIMEOUT_SECONDS,
-        stale_days: int = 4,
     ) -> None:
         self._timeout = float(timeout_seconds)
-        self._stale_days = int(stale_days)
 
     def fetch(self, trade_date: Optional[date] = None) -> UsMarketReviewData:
         target = trade_date or date.today()
@@ -331,15 +332,30 @@ class UsMarketReviewFetcher:
                     item.error = "no_data"
                 else:
                     as_of, last, prev = series
-                    item.status = "ok"
-                    item.value = round(last, 4)
-                    item.prev_close = round(prev, 4)
-                    item.change_pct = _change_pct(last, prev)
-                    item.as_of = as_of.isoformat() if as_of else None
-                    item.stale = self._is_stale(as_of, target)
+                    if as_of is None:
+                        # M-1: an undated bar cannot be proven to be (or to
+                        # precede) the target session, so it must not enter the
+                        # prompt as quantitative target-day data.
+                        item.status = "not_supported"
+                        item.error = "undated_bar"
+                    else:
+                        item.status = "ok"
+                        item.value = round(last, 4)
+                        item.prev_close = round(prev, 4)
+                        item.change_pct = _change_pct(last, prev)
+                        item.as_of = as_of.isoformat()
+                        # M-1 option B: an earlier-session bar may be used as a
+                        # fallback, but `stale` now means exactly "not the
+                        # target date" — never a 4-day grace period that lets
+                        # a 1-day-old bar masquerade as target-day data. The
+                        # prompt layer must surface `as of <date>` whenever
+                        # stale is true.
+                        item.stale = as_of != target
             result.items[key] = item
             if item.status == "ok":
                 result.ok_count += 1
+                if item.stale:
+                    result.stale_count += 1
             else:
                 result.missing_count += 1
 
@@ -354,9 +370,3 @@ class UsMarketReviewFetcher:
             "以指数与行业 ETF 的涨跌结构作代理，报告中不得编造具体家数。"
         )
         return result
-
-    def _is_stale(self, as_of: Optional[date], trade_date: date) -> bool:
-        if as_of is None:
-            return True
-        age = (trade_date - as_of).days
-        return age > self._stale_days

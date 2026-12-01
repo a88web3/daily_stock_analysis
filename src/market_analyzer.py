@@ -2344,11 +2344,16 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 return f"- {item.name}({item.key}): {reason}"
             sign = "+" if (item.change_pct or 0) > 0 else ""
             chg = f"{sign}{item.change_pct:.2f}%" if item.change_pct is not None else "n/a"
-            stale = " ⚠stale" if item.stale else ""
             val = item.value
             # 收益率类保留 2 位小数即可，点位/价格保留 2 位
             val_text = f"{val:.2f}" if val < 100000 else f"{val:,.0f}"
-            return f"- {item.name}({item.key}): {val_text} ({chg}){stale}"
+            # M-1 option B: any ok value whose bar is NOT the target session
+            # must carry its real date into the prompt so the model can never
+            # present an earlier close as target-day data.
+            if item.stale and item.as_of:
+                stamp = f" [as of {item.as_of}, not target session]" if en else f"（⚠ 非目标日数据，截至 {item.as_of}）"
+                return f"- {item.name}({item.key}): {val_text} ({chg}){stamp}"
+            return f"- {item.name}({item.key}): {val_text} ({chg})"
 
         lines: List[str] = []
         title = "## US Market Review Data (real fetched quotes)" if en else "## 美股复盘数据（真实抓取行情）"
@@ -2378,6 +2383,11 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 limit_lines.append(
                     f"- {data.missing_count} symbol(s) returned no data and are marked unavailable above."
                 )
+            if data.stale_count:
+                limit_lines.append(
+                    f"- {data.stale_count} value(s) are LAGGED quotes from an earlier session "
+                    "(marked [as of ...]); never present them as target-session closes."
+                )
         else:
             limit_lines.append(
                 "- 美联储/FOMC/CPI/PCE/就业属事件类数据，无免费行情源；仅据新闻定性判断，不得编造具体数值。"
@@ -2387,6 +2397,11 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             )
             if data.missing_count:
                 limit_lines.append(f"- 上述有 {data.missing_count} 个标的无数据，已标注“数据缺失”。")
+            if data.stale_count:
+                limit_lines.append(
+                    f"- 上述有 {data.stale_count} 个数值来自更早交易时段（行内已标注“截至”日期），"
+                    "不得当作目标复盘日收盘数据表述。"
+                )
         lines.append(f"\n{limits_title}")
         lines.extend(limit_lines)
 

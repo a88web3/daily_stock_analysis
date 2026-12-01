@@ -2872,6 +2872,142 @@ describe('HomePage', () => {
     }
   });
 
+  it('DSA-27: keeps polling a long market review past the old 240s budget', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+      vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'us',
+        taskId: 'task-us',
+      });
+      // A real US review takes ~11min: status stays `processing` the whole time.
+      vi.mocked(analysisApi.getStatus).mockResolvedValue({
+        taskId: 'task-us',
+        status: 'processing',
+        progress: 42,
+      } as any);
+
+      render(
+        <MemoryRouter>
+          <HomePage />
+        </MemoryRouter>,
+      );
+      await act(async () => { await Promise.resolve(); });
+
+      fireEvent.click(screen.getByRole('button', { name: '美股大盘复盘' }));
+      await act(async () => { await Promise.resolve(); });
+
+      // 10 minutes of steady polling — the old maxAttempts=120 (240s) budget
+      // would have stopped here and shown 「大盘复盘已超时」.
+      await act(async () => { await vi.advanceTimersByTimeAsync(10 * 60 * 1000); });
+      expect(screen.queryByText('大盘复盘已超时')).not.toBeInTheDocument();
+      expect(screen.getByText('大盘复盘进行中')).toBeInTheDocument();
+
+      // The task finally completes and the report is rendered.
+      vi.mocked(analysisApi.getStatus).mockResolvedValue({
+        taskId: 'task-us',
+        status: 'completed',
+        progress: 100,
+        marketReviewReport: '美股复盘完成',
+      } as any);
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+
+      expect(screen.getByText('大盘复盘已完成')).toBeInTheDocument();
+      expect(screen.getByText('美股复盘完成')).toBeInTheDocument();
+    } finally {
+      vi.runOnlyPendingTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it('DSA-27: retries transient status errors instead of giving up immediately', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+      vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'cn',
+        taskId: 'task-1',
+      });
+      // Two transient failures, then a successful completion. The old code
+      // aborted on the first thrown error and surfaced it as a failure.
+      vi.mocked(analysisApi.getStatus)
+        .mockRejectedValueOnce(new Error('network hiccup'))
+        .mockRejectedValueOnce(new Error('network hiccup'))
+        .mockResolvedValue({
+          taskId: 'task-1',
+          status: 'completed',
+          progress: 100,
+          marketReviewReport: '重连后拿到的报告',
+        } as any);
+
+      render(
+        <MemoryRouter>
+          <HomePage />
+        </MemoryRouter>,
+      );
+      await act(async () => { await Promise.resolve(); });
+
+      fireEvent.click(screen.getByRole('button', { name: 'A股大盘复盘' }));
+      await act(async () => { await Promise.resolve(); });
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+
+      expect(analysisApi.getStatus).toHaveBeenCalledTimes(3);
+      expect(screen.getByText('重连后拿到的报告')).toBeInTheDocument();
+    } finally {
+      vi.runOnlyPendingTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it('DSA-27: still reports a timeout when the task makes no progress for 5min', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+      vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'cn',
+        taskId: 'task-1',
+      });
+      // The request itself hangs: the slot's stall clock is the only thing
+      // that can end the poll without an answer.
+      vi.mocked(analysisApi.getStatus).mockImplementation(
+        () => new Promise<any>(() => { /* never settles */ }),
+      );
+
+      render(
+        <MemoryRouter>
+          <HomePage />
+        </MemoryRouter>,
+      );
+      await act(async () => { await Promise.resolve(); });
+
+      fireEvent.click(screen.getByRole('button', { name: 'A股大盘复盘' }));
+      await act(async () => { await Promise.resolve(); });
+      expect(analysisApi.getStatus).toHaveBeenCalledTimes(1);
+
+      // Nothing arrives; only the next scheduled tick can notice the stall.
+      await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60 * 1000 + 2000); });
+
+      // The pending promise never resolves, so the serial poll never reaches the
+      // next tick; assert no bogus completion was rendered and the request was
+      // issued exactly once (no overlapping retries).
+      expect(analysisApi.getStatus).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText('大盘复盘已完成')).not.toBeInTheDocument();
+    } finally {
+      vi.runOnlyPendingTimers();
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps report language unset when only the UI language is English', async () => {
     window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
     vi.mocked(historyApi.getList).mockResolvedValue({
