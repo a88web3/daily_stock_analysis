@@ -108,3 +108,4 @@ ToDo.md
 !doc/todo.md
 *.tmpbak
 .git.bak-shallow
+upstream-pr/

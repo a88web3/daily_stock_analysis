@@ -505,6 +505,16 @@ analyzer/notification 相关 330 passed；`test_runtime_scheduler_service` +
 ### 遗留观察项
 - DSA-04 行情源限流降级：持续观察，无待办动作。
 - DSA-11 回测时间泄漏核验：独立 P2 任务（见 §5 活跃清单），非本次范围。
-- 上游 PR：两项测试修复（P1-2）已在本仓库 main 提交，另建
-  `upstream/fix-two-tests` 分支推送，供向 ZhuLinsen/daily_stock_analysis 提 PR。
+- 上游 PR：两项测试修复（P1-2）已在本仓库 main 提交；另在基于
+  `ZhuLinsen/daily_stock_analysis@main` 的 worktree 上重放并验证（原代码
+  2 failed → 修复后 7 passed），以 `format-patch` 导出到 `upstream-pr/`
+  （目录已 gitignore）：`0001-fix-scheduler-enumerate-descendants-via-pgrep-BFS-wh.patch`、
+  `0002-test-market-review-make-the-RecursionError-appendix-.patch`。
+  未直接推分支的原因：本 fork 为 squash 初始化，与上游历史无共同祖先，
+  推分支需全量重传上游历史；用户可在任意上游 clone 中
+  `git checkout -b fix-two-flaky-tests upstream/main && git am upstream-pr/*.patch`
+  后直接开 PR（gh 本机不可用，PR 需手动创建）。
+- 第 3 项 dedup 隔离修复（test_schedule_startup_dedup setUp 净化泄漏键）
+  仅随 main，不提上游：触发条件依赖「开发者本机 .env 开启调度」的
+  fork 场景，上游 CI 环境不会命中。
 
