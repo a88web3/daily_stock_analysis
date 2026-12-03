@@ -231,6 +231,33 @@ def _is_etf_code(code: str) -> bool:
     )
 
 
+def supports_chip_distribution(code: str) -> bool:
+    """该标的在当前数据源矩阵下是否**可能**取到筹码分布数据。
+
+    筹码分布（ak.stock_cyq_em 等）是 A 股专属能力：美股、港股、日韩台以及
+    A 股 ETF/指数都没有对应数据源。返回 False 表示"这类标的本来就没有筹码
+    数据"，而不是"本次抓取失败"——两者必须在报告里区分开，否则美股/ETF 的
+    每一份报告都会被误标成「筹码缺失」，看起来像故障。
+
+    注意：返回 True 不保证抓取成功，只表示该市场在能力矩阵内。
+    """
+    normalized = normalize_stock_code(code)
+    if not normalized:
+        return False
+    if _is_etf_code(normalized):
+        return False
+    from data_provider.us_index_mapping import is_us_index_code, is_us_stock_code
+    if is_us_stock_code(normalized) or is_us_index_code(normalized):
+        return False
+    if _is_hk_market(normalized):
+        return False
+    if is_suffix_market_symbol(normalized, "jp") or is_suffix_market_symbol(normalized, "kr"):
+        return False
+    if is_suffix_market_symbol(normalized, "tw"):
+        return False
+    return True
+
+
 def _coerce_chip_metric(value: Any) -> Optional[float]:
     try:
         if value is None:

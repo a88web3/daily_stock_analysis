@@ -607,7 +607,10 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
             )
         )
         quote_block = pack.blocks["quote"]
-        self.assertEqual(quote_block.status.value, "fallback")
+        # DSA-28: yfinance 是日韩台主源，成功取数时标自己的源标签（available），
+        # 不再沿用 FALLBACK —— 旧行为让每一份美股/日韩台报告的行情块都被
+        # 显示成「降级」，看起来像故障。
+        self.assertEqual(quote_block.status.value, "available")
         self.assertEqual(quote_block.items["quote_date"].value, "2026-11-13")
         self.assertNotIn("quote_stale", quote_block.warnings)
         self.assertNotIn("provider_timestamp", quote_block.metadata)

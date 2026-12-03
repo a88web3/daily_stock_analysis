@@ -265,9 +265,15 @@ def _build_technical_block(
         artifacts.enhanced_context
     )
     warnings = [_REALTIME_OVERLAY_WARNING] if has_realtime_overlay else []
+    # DSA-28: 「技术」块只有在实时值**确实是估算**（盘中未收盘的交易日）时
+    # 才降级为 partial。盘后场景下实时报价就是当日真实收盘，与日线口径一致，
+    # 属于完整数据，不应被无端标成「部分可用」。
+    # 判定信号优先级：is_partial_bar / is_estimated / estimated_fields
+    # （显式估算标记）> data_source 以 realtime: 开头（通用实时覆盖标记，
+    # 可能只是同一交易日的真实收盘，不能单独作为降级依据）。
     block_status = (
         ContextFieldStatus.PARTIAL
-        if has_realtime_overlay
+        if explicit_intraday_overlay
         else ContextFieldStatus.AVAILABLE
     )
     items: Dict[str, AnalysisContextItem] = {
@@ -279,7 +285,11 @@ def _build_technical_block(
     }
     if has_realtime_overlay:
         items["intraday_overlay"] = AnalysisContextItem(
-            status=ContextFieldStatus.ESTIMATED,
+            status=(
+                ContextFieldStatus.ESTIMATED
+                if explicit_intraday_overlay
+                else ContextFieldStatus.AVAILABLE
+            ),
             value=(artifacts.enhanced_context or {}).get("today"),
             warnings=list(warnings),
         )

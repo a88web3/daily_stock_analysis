@@ -293,6 +293,10 @@ def test_technical_missing_and_realtime_overlay_statuses_are_explicit() -> None:
     assert missing.status == ContextFieldStatus.MISSING
     assert missing.items["trend_result"].missing_reason == "trend_result_missing"
 
+    # DSA-28: 仅凭 ``data_source="realtime:..."`` 不再把技术块降级为 partial。
+    # 该标记只说明「today 来自实时源」，而盘后时实时源取到的就是当日真实收盘，
+    # 与日线口径一致，属于完整数据。真正的估算场景由 is_partial_bar /
+    # is_estimated / estimated_fields 显式标记（见下方 explicit_pack）。
     pack = AnalysisContextBuilder.build(
         _artifacts(
             enhanced_context={
@@ -305,9 +309,10 @@ def test_technical_missing_and_realtime_overlay_statuses_are_explicit() -> None:
     )
     block = pack.blocks["technical"]
 
-    assert block.status == ContextFieldStatus.PARTIAL
+    assert block.status == ContextFieldStatus.AVAILABLE
     assert block.items["trend_result"].status == ContextFieldStatus.AVAILABLE
-    assert block.items["intraday_overlay"].status == ContextFieldStatus.ESTIMATED
+    # 覆盖事实仍然保留，只是状态不再是「估算」。
+    assert block.items["intraday_overlay"].status == ContextFieldStatus.AVAILABLE
     assert "intraday_realtime_overlay" in block.warnings
     assert "intraday_realtime_overlay" in pack.data_quality.warnings
 

@@ -424,3 +424,34 @@ H-1（跨进程锁协议，涉及 CLI/Bot 契约）→ H-2（yfinance timeout）
 - `test_system_config_api` / `test_market_analyzer_generate_text` / `test_fetcher_source_optimization` → 单独运行全部通过，属测试执行顺序污染。
 
 
+### DSA-28｜数据上下文状态标签错位（美股/ETF 全被误标「降级」）— COMPLETED（2026-12-02）
+
+**现象**：首页「数据上下文」面板对美股/ETF 显示「行情=降级」「技术=部分可用」「筹码=缺失」，
+质量分只有 79/100；而同样分析 A 股（600519）显示「行情=可用」，看起来像美股数据源坏了。
+
+**根因（3 处，全部是标签写错，不是数据问题）**：
+
+| # | 位置 | 问题 |
+|---|---|---|
+| 1 | `data_provider/yfinance_fetcher.py:811,1015` | yfinance 的**取数成功路径**写成了 `source=RealtimeSource.FALLBACK`。yfinance 是美股/港股/日韩台主源，成功时本该有自己的标签；反倒真正兜底的 Stooq（`:709`）标的是 `STOOQ`。结果每一份美股/ETF 报告的行情块恒为 `fallback`(65 分)，并被 UI 显示成「降级」。 |
+| 2 | `src/core/pipeline.py`（筹码能力） | `chip_not_supported` 标记**从未被任何代码设置**（只有测试里手工构造），所以美股/ETF 明明「天然没有筹码数据」，却被统一标成「缺失」——报告里显示「筹码数据未进入本次分析」，看起来像故障。 |
+| 3 | `src/core/pipeline.py` + `src/services/analysis_context_builder.py` | 实时报价覆盖日线时**无条件**设 `is_estimated=True`，而 builder 又把「仅凭 `data_source` 以 `realtime:` 开头」当作降级依据。盘后场景下实时源取到的**就是当日真实收盘**（与日线同口径），却被当成「估算」→ 技术块降为 partial。 |
+
+**修复**：
+1. `RealtimeSource` 新增 `YFINANCE` / `FINNHUB` / `ALPHAVANTAGE` 三个专属标签；
+   yfinance、Finnhub、Alpha Vantage 的成功路径不再占用 `FALLBACK`。
+2. `data_provider/base.py` 新增 `supports_chip_distribution(code)` 能力矩阵
+   （美股/港股/日韩台/A股 ETF/美股指数 → 不支持）；pipeline 在构造 artifacts 时写入
+   `chip_not_supported`，区分「本来就没有」与「抓取失败」。
+3. pipeline 只在**日线日期早于当前交易时段**（真·盘中未收盘）时才标 `is_estimated`；
+   builder 改为以 `is_partial_bar` / `is_estimated` / `estimated_fields` 判定是否降级，
+   不再单凭 `data_source="realtime:..."` 就降级。
+
+**效果（美股盘后场景）**：质量分 **79 → 98**
+行情 `fallback → available`｜技术 `partial → available`｜筹码 `missing → not_supported`
+
+盘中估算场景仍正确保留 `technical=partial`，未放松真正的降级信号。
+
+**验证**：新增 `tests/test_context_status_labels.py`（20 项，含源码级守卫），
+更新 2 项锁住旧 bug 的契约断言；后端全量 9467 passed / 37 failed（37 项经
+stash 基线对照全部为既有环境问题，非本批引入）。

@@ -234,7 +234,12 @@ class PipelineMarketPhaseContextTestCase(unittest.TestCase):
         self.assertEqual(artifacts.news_result_count, 3)
         self.assertEqual(
             artifacts.metadata,
-            {"query_id": "q-legacy", "trigger_source": "api"},
+            {
+                "query_id": "q-legacy",
+                "trigger_source": "api",
+                # DSA-28: A 股个股支持筹码分布，因此 not_supported 为 False。
+                "chip_not_supported": False,
+            },
         )
 
     def test_context_snapshot_strips_runtime_portfolio_context(self):
@@ -310,7 +315,12 @@ class PipelineMarketPhaseContextTestCase(unittest.TestCase):
         self.assertIsNone(artifacts.news_result_count)
         self.assertEqual(
             artifacts.metadata,
-            {"query_id": "q-agent", "trigger_source": "system"},
+            {
+                "query_id": "q-agent",
+                "trigger_source": "system",
+                # DSA-28: A 股个股支持筹码分布，因此 not_supported 为 False。
+                "chip_not_supported": False,
+            },
         )
 
         daily_context = {

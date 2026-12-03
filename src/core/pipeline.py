@@ -28,7 +28,7 @@ import pandas as pd
 from src.config import FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT, get_config, Config
 from src.storage import get_db
 from data_provider import DataFetcherManager
-from data_provider.base import is_bse_code, normalize_stock_code
+from data_provider.base import is_bse_code, normalize_stock_code, supports_chip_distribution
 from data_provider.realtime_types import ChipDistribution
 from src.analyzer import (
     GeminiAnalyzer,
@@ -1060,6 +1060,7 @@ class StockAnalysisPipeline:
                     news_result_count=news_result_count,
                     query_id=query_id,
                     portfolio_context=portfolio_context,
+                    is_index=is_index,
                 ),
                 report_language=report_language,
                 code=code,
@@ -1393,6 +1394,15 @@ class StockAnalysisPipeline:
                 source = getattr(realtime_quote, 'source', None)
                 source_name = getattr(source, 'value', source)
                 source_name = str(source_name) if source_name is not None else 'unknown'
+                # DSA-28: 实时报价覆盖日线时，只有当它代表的是**尚未收盘**的
+                # 交易日才需要标成「估算」。若实时报价与日线属于同一交易日
+                # （盘后场景，或日线已是最新收盘），实时值就是当日真实收盘，
+                # 再标 is_estimated=True 会让「技术」块无端降级为「部分可用」。
+                # 判定依据：日线日期早于当前交易时段 → 需要估算（盘中未完）；
+                # 否则 → 实时值即当日真实值，不是估算。
+                overlay_is_estimate = bool(
+                    orig_today_date and session_date and orig_today_date < session_date
+                )
                 open_p = getattr(realtime_quote, 'open_price', None) or getattr(
                     realtime_quote, 'pre_close', None
                 ) or yesterday_close or orig_today.get('open') or price
@@ -1415,7 +1425,8 @@ class StockAnalysisPipeline:
                     'date': market_today,
                     'data_source': f"realtime:{source_name}",
                     'realtime_source': source_name,
-                    'is_estimated': True,
+                    # DSA-28: 仅在实时值代表未收盘交易日时才标估算。
+                    'is_estimated': overlay_is_estimate,
                 }
                 estimated_fields = [
                     'close', 'open', 'high', 'low', 'ma5', 'ma10', 'ma20',
@@ -1429,7 +1440,8 @@ class StockAnalysisPipeline:
                 if pct is not None:
                     realtime_today['pct_chg'] = pct
                     estimated_fields.append('pct_chg')
-                realtime_today['estimated_fields'] = estimated_fields
+                if overlay_is_estimate:
+                    realtime_today['estimated_fields'] = estimated_fields
                 if isinstance(market_phase_context, dict) and "is_partial_bar" in market_phase_context:
                     realtime_today['is_partial_bar'] = market_phase_context.get("is_partial_bar")
                 if fetched_at is not None:
@@ -1873,6 +1885,7 @@ class StockAnalysisPipeline:
                     query_id=query_id,
                     base_context=analysis_context,
                     portfolio_context=portfolio_context,
+                    is_index=is_index,
                 ),
                 report_language=report_language,
                 code=code,
@@ -3507,6 +3520,7 @@ class StockAnalysisPipeline:
         news_result_count: Optional[int],
         query_id: str,
         portfolio_context: Optional[Dict[str, Any]] = None,
+        is_index: bool = False,
     ) -> PipelineAnalysisArtifacts:
         return PipelineAnalysisArtifacts(
             code=code,
@@ -3524,6 +3538,11 @@ class StockAnalysisPipeline:
             metadata={
                 "query_id": query_id,
                 "trigger_source": self.query_source,
+                # 筹码分布是 A 股专属能力：美股/港股/日韩台/A股 ETF 天然没有数据。
+                # 显式标记为 not_supported，避免报告把它们误显示成「筹码缺失」。
+                "chip_not_supported": (
+                    is_index or not supports_chip_distribution(code)
+                ),
             },
             portfolio_context=dict(portfolio_context) if isinstance(portfolio_context, dict) else None,
         )
@@ -3540,6 +3559,7 @@ class StockAnalysisPipeline:
         query_id: str,
         base_context: Optional[Dict[str, Any]] = None,
         portfolio_context: Optional[Dict[str, Any]] = None,
+        is_index: bool = False,
     ) -> PipelineAnalysisArtifacts:
         context_candidate = base_context
         if not isinstance(context_candidate, dict):
@@ -3574,6 +3594,10 @@ class StockAnalysisPipeline:
             metadata={
                 "query_id": query_id,
                 "trigger_source": self.query_source,
+                # 同 legacy 路径：区分「天然不支持筹码」与「抓取失败」。
+                "chip_not_supported": (
+                    is_index or not supports_chip_distribution(code)
+                ),
             },
             portfolio_context=dict(portfolio_context) if isinstance(portfolio_context, dict) else None,
         )
