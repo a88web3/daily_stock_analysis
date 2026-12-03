@@ -177,3 +177,47 @@ def get_market_guidelines(stock_code: Optional[str], lang: str = "zh") -> str:
     market = detect_market(stock_code)
     lang_key = "en" if lang in ("en", "ko") else "zh"
     return _MARKET_GUIDELINES.get(market, _MARKET_GUIDELINES["cn"])[lang_key]
+
+
+# -- Market price currency (DSA-29 P1-1) --
+# 中文报告里的价格单位必须跟随标的实际计价币种：此前 prompt 模板与表格统一
+# 硬编码「元」（人民币语义），美股/港股报告会出现「73.83 元」这类错误单位。
+# zh 后缀映射与 notification._CURRENCY_SUFFIX 保持同一词表；en/ko 模板不带单位
+# 后缀（price_unit=""），此处仅提供 ISO 代码供需要时使用。
+_MARKET_CURRENCY_ZH_SUFFIX = {
+    "cn": "元",        # 人民币（A 股）
+    "hk": "港元",
+    "us": "美元",
+    "jp": "日元",
+    "kr": "韩元",
+    "tw": "新台币",
+}
+
+_MARKET_CURRENCY_ISO = {
+    "cn": "CNY",
+    "hk": "HKD",
+    "us": "USD",
+    "jp": "JPY",
+    "kr": "KRW",
+    "tw": "TWD",
+}
+
+
+def get_price_unit(stock_code: Optional[str], lang: str = "zh") -> str:
+    """Return the display currency unit for a stock's prices in prompts/reports.
+
+    ``lang='zh'`` returns the Chinese suffix (元/港元/美元/…), matching
+    ``notification._CURRENCY_SUFFIX``; English/Korean templates render prices
+    without a unit suffix and should use ``get_currency_iso`` instead.
+    Unknown markets fall back to 元 to preserve the legacy A-share default.
+    """
+    market = detect_market(stock_code)
+    if lang in ("en", "ko"):
+        return ""
+    return _MARKET_CURRENCY_ZH_SUFFIX.get(market, "元")
+
+
+def get_currency_iso(stock_code: Optional[str]) -> str:
+    """Return the ISO-4217 code ('USD'/'HKD'/'CNY'/…) for a stock's market."""
+    market = detect_market(stock_code)
+    return _MARKET_CURRENCY_ISO.get(market, "CNY")

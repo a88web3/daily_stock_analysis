@@ -106,7 +106,12 @@ from src.schemas.decision_scale import (
     score_band_metadata,
 )
 from src.schemas.report_schema import AnalysisReportSchema
-from src.market_context import detect_market, get_market_role, get_market_guidelines
+from src.market_context import (
+    detect_market,
+    get_market_role,
+    get_market_guidelines,
+    get_price_unit,
+)
 from src.services.daily_market_context import format_daily_market_context_prompt_section
 from src.cross_asset_context_prompt import format_cross_asset_context_prompt_section
 from src.market_phase_prompt import format_market_phase_prompt_section
@@ -1531,6 +1536,63 @@ def _sync_stability_dashboard_fields(result: "AnalysisResult") -> None:
     dashboard["sentiment_score"] = getattr(result, "sentiment_score", None)
     dashboard["operation_advice"] = getattr(result, "operation_advice", None)
     dashboard["decision_type"] = getattr(result, "decision_type", None)
+
+
+# DSA-29 P1-1: LLM 对无数据字段常显式回传 null（键存在、值为 None）。渲染层
+# 的 `d.get(key, 'N/A')` 只在**键缺失**时兜底，键存在但为 None 时会把字面量
+# "None" 打进报告（例：`量比 None (缩量) | 换手率 None%`）。统一在 dashboard
+# 入库前把 None 叶子替换为 'N/A'——这正是本项目既有的缺失占位语义
+# （`_is_value_placeholder`/`is_chip_placeholder_value` 把 'N/A' 视作占位，
+# `fill_*_if_needed` 系列仍可把 'N/A' 覆盖为真实数值），且修复点收敛在一处。
+_MISSING_DISPLAY = "N/A"
+_NONE_LEAF_SCAN_MAX_DEPTH = 4
+# reason 类字段保持 None→空 的原语义（is_chip_structure_unavailable 用
+# `str(raw or "")` 判空：写成 "N/A" 会被误读成「存在不可用原因」）。
+_NONE_LEAF_SKIP_KEYS = frozenset({"chip_unavailable_reason", "unavailable_reason", "chip_unavailable"})
+# 容器类键（值应为 dict/list）为 None 时保持 None：各渲染端已按
+# `.get(key) or {}` / `if x:` 防御处理；若替换成字符串 "N/A" 反而会让
+# `if chip_data:` 误判为真并触发 str.get 崩溃。
+_NONE_LEAF_CONTAINER_KEYS = frozenset({
+    "data_perspective", "core_conclusion", "trend_status", "price_position",
+    "volume_analysis", "chip_structure", "battle_plan", "sniper_points",
+    "position_strategy", "action_checklist", "intelligence", "risk_alerts",
+    "positive_catalysts", "latest_news", "phase_decision",
+    "decision_score_calibration", "watch_conditions", "data_limitations",
+})
+# 拥有专属归一化管线的子树：完全不动（既不替换本键 None，也不递归内部）。
+# signal_attribution 的 None 是「无归因内容」的判定信号——
+# `signal_attribution_has_content` 用 bool() 检查 strongest_* 键，写成
+# "N/A" 会把空归因误判为有内容并渲染出「N/A」小节（契约见
+# tests/test_signal_attribution_e2e.py::test_non_finite_signal_attribution_is_hidden_across_real_paths）。
+_NONE_LEAF_STOP_KEYS = frozenset({"signal_attribution"})
+
+
+def _replace_none_leaves(node: Any, depth: int = 0) -> None:
+    """In-place: replace scalar ``None`` leaves inside nested dicts with 'N/A'.
+
+    Container-typed keys keep ``None`` (renderers already guard with
+    ``or {}`` / ``if x:``); reason keys keep ``None`` (empty-string semantics);
+    dedicated-normalizer subtrees listed in ``_NONE_LEAF_STOP_KEYS`` are
+    left completely untouched.
+    """
+    if depth > _NONE_LEAF_SCAN_MAX_DEPTH:
+        return
+    if isinstance(node, dict):
+        for key, value in list(node.items()):
+            if key in _NONE_LEAF_STOP_KEYS:
+                continue
+            if value is None:
+                if key in _NONE_LEAF_SKIP_KEYS or key in _NONE_LEAF_CONTAINER_KEYS:
+                    continue
+                node[key] = _MISSING_DISPLAY
+            elif isinstance(value, (dict, list)):
+                _replace_none_leaves(value, depth + 1)
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            if value is None:
+                node[index] = _MISSING_DISPLAY
+            elif isinstance(value, (dict, list)):
+                _replace_none_leaves(value, depth + 1)
 
 
 def _as_dict_for_decision_guard(value: Any) -> Dict[str, Any]:
@@ -2973,6 +3035,14 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 .replace("{default_skill_policy_section}", default_skill_policy_section)
                 .replace("{skills_section}", skills_section)
             )
+        # DSA-29 P1-1: zh 模板的作战计划示例硬编码了 A 股单位（「XX元」），
+        # 非人民币市场必须替换为实际计价币种（XX美元/XX港元/…），否则模型会
+        # 照着示例给美股输出「73.83元」。A 股（元）保持字节级不变；英文模板
+        # 不含「XX元」字面量，替换为无害 no-op。
+        if not use_english_template:
+            price_unit_zh = get_price_unit(stock_code, "zh")
+            if price_unit_zh and price_unit_zh != "元":
+                base_prompt = base_prompt.replace("XX元", f"XX{price_unit_zh}")
         if lang == "en":
             return base_prompt + """
 
@@ -4730,7 +4800,10 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             amount_label = "Realtime Turnover" if realtime_overlay_quote else "Turnover"
             open_label, high_label, low_label = "Open", "High", "Low"
         else:
-            price_unit = " 元"
+            # DSA-29 P1-1: zh 报告的价格单位按标的实际计价币种（美股→美元、
+            # 港股→港元…），不再统一硬编码「元」。A 股仍为「 元」，与旧行为一致。
+            unit_zh = get_price_unit(code, "zh")
+            price_unit = f" {unit_zh}" if unit_zh else " 元"
             pct_chg_label = "实时涨跌幅" if realtime_overlay_quote else "涨跌幅"
             volume_label = "实时成交量" if realtime_overlay_quote else "成交量"
             amount_label = "实时成交额" if realtime_overlay_quote else "成交额"
@@ -4750,7 +4823,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             [
                 f"| {pct_chg_label} | {today.get('pct_chg', 'N/A')}% |",
                 f"| {volume_label} | {self._format_volume(today.get('volume'), report_language)} |",
-                f"| {amount_label} | {self._format_amount(today.get('amount'), report_language)} |",
+                f"| {amount_label} | {self._format_amount(today.get('amount'), report_language, get_price_unit(code, 'zh'))} |",
             ]
         )
         quote_rows_text = "\n".join(quote_rows)
@@ -4867,13 +4940,13 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 ### 实时行情增强数据
 | 指标 | 数值 | 解读 |
 |------|------|------|
-| 当前价格 | {rt.get('price', 'N/A')} 元 | |
+| 当前价格 | {rt.get('price', 'N/A')}{price_unit} | |
 | **量比** | **{rt.get('volume_ratio', 'N/A')}** | {rt.get('volume_ratio_desc', '')} |
 | **换手率** | **{rt.get('turnover_rate', 'N/A')}%** | |
 | 市盈率(动态) | {rt.get('pe_ratio', 'N/A')} | |
 | 市净率 | {rt.get('pb_ratio', 'N/A')} | |
-| 总市值 | {self._format_amount(rt.get('total_mv'))} | |
-| 流通市值 | {self._format_amount(rt.get('circ_mv'))} | |
+| 总市值 | {self._format_amount(rt.get('total_mv'), 'zh', get_price_unit(code, 'zh'))} | |
+| 流通市值 | {self._format_amount(rt.get('circ_mv'), 'zh', get_price_unit(code, 'zh'))} | |
 | 60日涨跌幅 | {rt.get('change_60d', 'N/A')}% | 中期表现 |
 """
 
@@ -5077,7 +5150,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | 指标 | 数值 | 健康标准 |
 |------|------|----------|
 | **获利比例** | **{profit_ratio:.1%}** | 70-90%时警惕 |
-| 平均成本 | {chip.get('avg_cost', 'N/A')} 元 | 现价应高于5-15% |
+| 平均成本 | {chip.get('avg_cost', 'N/A')}{price_unit} | 现价应高于5-15% |
 | 90%筹码集中度 | {chip.get('concentration_90', 0):.2%} | <15%为集中 |
 | 70%筹码集中度 | {chip.get('concentration_70', 0):.2%} | |
 | 筹码状态 | {chip.get('chip_status', unknown_text)} | |
@@ -5489,18 +5562,20 @@ Output the complete Decision Dashboard in JSON format."""
         else:
             return f"{volume:.0f} 股"
     
-    def _format_amount(self, amount: Optional[float], report_language: str = "zh") -> str:
-        """格式化成交额显示"""
+    def _format_amount(self, amount: Optional[float], report_language: str = "zh",
+                       currency_unit: str = "元") -> str:
+        """格式化成交额显示（DSA-29 P1-1: zh 单位跟随标的计价币种，默认「元」）"""
         if amount is None:
             return 'N/A'
         if normalize_report_language(report_language) in ("en", "ko"):
             return self._format_scaled_number_en(amount)
+        unit = currency_unit or "元"
         if amount >= 1e8:
-            return f"{amount / 1e8:.2f} 亿元"
+            return f"{amount / 1e8:.2f} 亿{unit}"
         elif amount >= 1e4:
-            return f"{amount / 1e4:.2f} 万元"
+            return f"{amount / 1e4:.2f} 万{unit}"
         else:
-            return f"{amount:.0f} 元"
+            return f"{amount:.0f} {unit}"
 
     @staticmethod
     def _format_scaled_number_en(value: float) -> str:
@@ -5836,6 +5911,10 @@ Output the complete Decision Dashboard in JSON format."""
 
             # 提取 dashboard 数据
             dashboard = data.get('dashboard', None)
+            # DSA-29 P1-1: LLM 显式回传的 null 会穿透渲染层的 .get(key, 'N/A')
+            # 兜底，把 "None" 打进报告；入库前统一替换为既有占位语义 'N/A'。
+            if isinstance(dashboard, dict):
+                _replace_none_leaves(dashboard)
             guardrail_reason = data.get("guardrail_reason") or data.get("downgrade_reason")
             if guardrail_reason and isinstance(dashboard, dict):
                 score_calibration = dashboard.get("decision_score_calibration")
