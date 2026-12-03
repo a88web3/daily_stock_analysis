@@ -87,38 +87,46 @@ def _run_scheduled_analysis_process(
     })
 
 
-def _posix_descendant_process_ids(root_pid: int) -> Set[int]:
-    """Return a best-effort snapshot of descendants before the root exits."""
+def _posix_direct_child_pids(parent_pid: int) -> List[int]:
+    """Return direct children of ``parent_pid`` via pgrep (empty on any failure)."""
     try:
         completed = subprocess.run(
-            ["ps", "-axo", "pid=,ppid="],
+            ["pgrep", "-P", str(parent_pid)],
             check=False,
             capture_output=True,
             text=True,
             timeout=5,
         )
     except (OSError, subprocess.SubprocessError):
-        return set()
-
-    children_by_parent: Dict[int, List[int]] = {}
+        return []
+    # pgrep exits 1 when there are simply no matches.
+    if completed.returncode not in (0, 1):
+        return []
+    pids: List[int] = []
     for line in completed.stdout.splitlines():
-        parts = line.split()
-        if len(parts) != 2:
-            continue
         try:
-            pid, parent_pid = (int(value) for value in parts)
+            pids.append(int(line.strip()))
         except ValueError:
             continue
-        children_by_parent.setdefault(parent_pid, []).append(pid)
+    return pids
 
+
+def _posix_descendant_process_ids(root_pid: int) -> Set[int]:
+    """Return a best-effort snapshot of descendants before the root exits.
+
+    Uses iterative ``pgrep -P`` BFS instead of a single ``ps -axo pid=,ppid=``
+    dump: ``ps`` is a setuid binary and is blocked in hardened/sandboxed
+    environments, which silently degraded this enumeration to an empty set and
+    let nested-session descendants survive stop/timeout cleanup.
+    """
     descendants: Set[int] = set()
-    pending = list(children_by_parent.get(root_pid, []))
+    pending = [root_pid]
     while pending:
         pid = pending.pop()
-        if pid in descendants:
-            continue
-        descendants.add(pid)
-        pending.extend(children_by_parent.get(pid, []))
+        for child_pid in _posix_direct_child_pids(pid):
+            if child_pid not in descendants:
+                descendants.add(child_pid)
+                pending.append(child_pid)
     return descendants
 
 

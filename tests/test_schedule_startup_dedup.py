@@ -456,6 +456,15 @@ class ScheduleStartupDedupIntegrationTestCase(unittest.TestCase):
             os.environ, {"ENV_FILE": str(self.env_path)}, clear=False
         )
         self.env_patch.start()
+        # DSA-30 isolation: an earlier import/test may have run load_dotenv on
+        # the developer's real .env and leaked file-priority keys into the
+        # process os.environ. Config's bootstrap override capture would then
+        # misclassify those leaked values as explicit process overrides and
+        # flip SCHEDULE_* assertions. Start from a clean slate for them; each
+        # test still sets exactly what it patches explicitly. patch.dict
+        # restores the original mapping on stop, so the pop is contained.
+        for _leaked_key in Config._WEBUI_RUNTIME_ENV_FILE_PRIORITY_KEYS:
+            os.environ.pop(_leaked_key, None)
         self.actions_env_patch = patch.dict(
             os.environ, {"GITHUB_ACTIONS": "false"}, clear=False
         )
@@ -1348,6 +1357,15 @@ class SerialStartupDedupRegressionTestCase(unittest.TestCase):
             os.environ, {"ENV_FILE": str(self.env_path)}, clear=False
         )
         self.env_patch.start()
+        # DSA-30 isolation: an earlier import/test may have run load_dotenv on
+        # the developer's real .env and leaked file-priority keys into the
+        # process os.environ. Config's bootstrap override capture would then
+        # misclassify those leaked values as explicit process overrides and
+        # flip SCHEDULE_* assertions. Start from a clean slate for them; each
+        # test still sets exactly what it patches explicitly. patch.dict
+        # restores the original mapping on stop, so the pop is contained.
+        for _leaked_key in Config._WEBUI_RUNTIME_ENV_FILE_PRIORITY_KEYS:
+            os.environ.pop(_leaked_key, None)
         self.actions_env_patch = patch.dict(
             os.environ, {"GITHUB_ACTIONS": "false"}, clear=False
         )

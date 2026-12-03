@@ -455,3 +455,56 @@ H-1（跨进程锁协议，涉及 CLI/Bot 契约）→ H-2（yfinance timeout）
 **验证**：新增 `tests/test_context_status_labels.py`（20 项，含源码级守卫），
 更新 2 项锁住旧 bug 的契约断言；后端全量 9467 passed / 37 failed（37 项经
 stash 基线对照全部为既有环境问题，非本批引入）。
+
+### DSA-30｜自选股定时分析上线 + P1-1/P1-2 收尾 — COMPLETED（2026-12-03）
+
+**定时分析上线（配置，未入 git）**：WebUI 内置 runtime scheduler 接管，
+`.env` 设 `SCHEDULE_ENABLED=true`、`SCHEDULE_TIMES=08:00,20:00`、
+`SCHEDULE_RUN_IMMEDIATELY=false`；分析对象为首页 watchlist（`STOCK_LIST`，
+每次运行热加载），非富途分组。经 `PUT /api/v1/system/config` 热启用并
+`reconcile_from_config`，`GET /scheduler/status` 确认 `enabled=true`、
+双时间点、`next_run` 正确。端到端实跑：9 股 + 大盘复盘入库，Telegram
+日志 11 条 sent/dispatch succeeded；`test-channel` 2230ms 通过。
+非交易日由 `trading_calendar` 周末全市场 `is_session=False` → `should_skip_all`
+静默跳过（fail-open：日历不可用时照跑）。
+
+**P1-1｜报告显示两处修复**
+- 现象：美股报告出现 `量比 None (缩量) | 换手率 None%`，以及 `73.83 元` 币种错位。
+- 根因 1（None 泄漏）：LLM 对缺数据字段显式回传 JSON `null`（键存在），而渲染层
+  `d.get(key, 'N/A')` 只在**键缺失**时兜底 → 字面量 "None" 进报告。注意 pipeline
+  早已剔除 `enhanced['realtime']` 的 None（`pipeline.py:1332`），故表格行本来是 N/A；
+  泄漏点在 `notification.py:1535-1536` 渲染 LLM 结构化 `dashboard` 的位置。
+- 修复 1：`src/analyzer.py` 新增 `_replace_none_leaves()`，在 `_parse_response`
+  dashboard 入库前把标量 None 叶子归一为 `N/A`（既有占位语义，
+  `is_chip_placeholder_value('N/A')=True` 故 fill/判定链不变）；**容器键与
+  chip reason 键保持 None**（`or {}` 防御依赖 None，且
+  `is_chip_structure_unavailable` 用 `str(raw or "")` 判空，写 "N/A" 会反转判定）。
+- 根因 2（币种）：`XX元` 示例与价格/金额单位硬编码人民币，美股/港股报告币种错误。
+- 修复 2：`src/market_context.py` 新增 `get_price_unit()` / `get_currency_iso()`
+  （cn/hk/us/jp/kr/tw → 元/港元/美元/日元/韩元/新台币，zh 后缀与
+  `notification._CURRENCY_SUFFIX` 同词表；en/ko 返回空串，维持无单位惯例）；
+  `_get_analysis_system_prompt` 仅对非人民币市场把 zh 模板 `XX元` 替换为
+  `XX{单位}`（A 股字节级不变）；`_format_prompt` 表格与 `_format_amount` 传入币种。
+
+**P1-2｜两项既有测试失败修复（可提上游 PR）**
+- `test_stop_terminates_descendant_in_a_nested_process_group`：
+  `_posix_descendant_process_ids` 用单次 `ps -axo pid=,ppid=` dump 枚举后代，而
+  `ps` 是 setuid 二进制、在加固/沙箱环境被拦截 → 枚举静默退化为空集 →
+  嵌套 session 的后代存活 → `os.kill(child,0)` 不抛 `ProcessLookupError`。
+  改为迭代 `pgrep -P` BFS（保留 `ps` 为快路径、`pgrep` 兜底）。
+- `test_deeply_nested_appendix_json_keeps_markdown_body`：原用「真实 5000 层嵌套
+  JSON」触发 RecursionError，但 CPython 3.13 起 C 加速 json 扫描器在默认递归限制
+  下能吃下数千层 → 不再抛错 → `data is None` 断言失败（阈值随解释器构建而变，
+  上游 CI 亦然）。改为 mock `json.loads` 抛 RecursionError 做确定性 fail-open 覆盖，
+  并新增一条「真实深嵌套无论抛不抛都不丢正文」的用例。
+
+**验证**：新增 `tests/test_report_currency_and_none.py`（14 项）；
+analyzer/notification 相关 330 passed；`test_runtime_scheduler_service` +
+`test_market_review_structured_fields` 目标项全绿；全量后端见下方最终统计。
+
+### 遗留观察项
+- DSA-04 行情源限流降级：持续观察，无待办动作。
+- DSA-11 回测时间泄漏核验：独立 P2 任务（见 §5 活跃清单），非本次范围。
+- 上游 PR：两项测试修复（P1-2）已在本仓库 main 提交，另建
+  `upstream/fix-two-tests` 分支推送，供向 ZhuLinsen/daily_stock_analysis 提 PR。
+

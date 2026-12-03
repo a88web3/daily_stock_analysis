@@ -190,11 +190,33 @@ class TestStructuredAppendixExtraction:
         assert data is None
 
     def test_deeply_nested_appendix_json_keeps_markdown_body(self):
-        """超深嵌套附录 JSON 触发 RecursionError 时，已生成的 Markdown 正文必须保留。
+        """附录 JSON 解码抛 RecursionError 时，已生成的 Markdown 正文必须保留。
 
         修复前 json.loads 抛出的 RecursionError 未被 _parse_market_review_json_candidate
         捕获，会从附录提取一路抛到 _run_daily_review_parts，整份复盘崩溃。
+
+        注意：不能靠「构造真实超深嵌套 + 依赖解释器栈深」来触发 RecursionError——
+        CPython 3.13 起 C 加速的 json 扫描器在默认递归限制下能吃下数千层嵌套，
+        真实深度 fixture 在不同解释器/构建上不再稳定抛错（上游 CI 即因此失败）。
+        这里直接 mock json.loads 抛 RecursionError，确定性覆盖 fail-open 分支。
         """
+        report = (
+            "## 2026-06-05 A股大盘复盘\n\n### 一、盘面总览\n市场震荡分化。\n\n"
+            '```json\n{"summary": ' + "[" * 200 + "null" + "]" * 200 + "}\n```\n"
+        )
+        ma = _make_analyzer(report_text="复盘")
+
+        with patch(
+            "src.market_analyzer.json.loads",
+            side_effect=RecursionError("maximum recursion depth exceeded"),
+        ):
+            cleaned, data = ma._extract_structured_market_review_appendix(report)
+
+        assert "### 一、盘面总览" in cleaned, cleaned[:200]
+        assert data is None
+
+    def test_real_deep_nesting_stays_fail_open_whatever_the_parser_does(self):
+        """真实超深嵌套：无论当前解释器抛不抛 RecursionError，正文都不丢。"""
         deep = "null"
         for _ in range(5000):
             deep = "[" + deep + "]"
@@ -207,7 +229,6 @@ class TestStructuredAppendixExtraction:
         cleaned, data = ma._extract_structured_market_review_appendix(report)
 
         assert "### 一、盘面总览" in cleaned, cleaned[:200]
-        assert data is None
 
 
 class TestPayloadStructuredFields:
